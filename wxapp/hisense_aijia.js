@@ -38,7 +38,7 @@ const STATE_FILE = path.join(__dirname, "hisense_aijia_sign_state.json");
 const LOCK_DIR = path.join(__dirname, "hisense_aijia.lock");
 const CACHE_LOCK_DIR = path.join(__dirname, "hisense_aijia.cache.lock");
 const READ_ONLY = process.env.HISENSE_AIJIA_READ_ONLY === "1";
-const COOLDOWN_MS = Number(process.env.HISENSE_RECOVER_COOLDOWN_MS || 1800 * 1000);
+const COOLDOWN_MS = Math.max(Number(process.env.HISENSE_RECOVER_COOLDOWN_MS || 1800 * 1000) || 1800 * 1000, 1800 * 1000);
 const MAX_WRITES_PER_TASK = 2;
 const MAX_RECOVER_TOTAL = 2;
 
@@ -67,11 +67,34 @@ function readJsonStrict(file, label) {
     return v;
 }
 function writeJsonAtomic(file, obj) {
+    const dir = path.dirname(file);
     const tmp = file + ".tmp-" + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
-    fs.renameSync(tmp, file);
-    const back = readJsonStrict(file, path.basename(file));
-    return back !== null && JSON.stringify(back) === JSON.stringify(obj);
+    const buf = Buffer.from(JSON.stringify(obj, null, 2), "utf8");
+    let fd = null;
+    try {
+        fd = fs.openSync(tmp, "w", 0o600);
+        let off = 0;
+        while (off < buf.length) {
+            const n = fs.writeSync(fd, buf, off, buf.length - off);
+            if (!Number.isInteger(n) || n <= 0 || n > buf.length - off) throw new Error(`短写/零写/溢出 off=${off} n=${n}`);
+            off += n;
+        }
+        fs.fsyncSync(fd);
+        fs.closeSync(fd); fd = null;
+        fs.renameSync(tmp, file);
+        const dfd = fs.openSync(dir, "r");
+        let dirErr = null;
+        try { fs.fsyncSync(dfd); } catch (e) { dirErr = e; }
+        try { fs.closeSync(dfd); } catch (e) { if (!dirErr) dirErr = e; }
+        if (dirErr) throw dirErr;
+        const back = fs.readFileSync(file);
+        if (!Buffer.isBuffer(back) || !back.equals(buf)) throw new Error("回读字节不符");
+        return true;
+    } catch (e) {
+        if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+        try { fs.unlinkSync(tmp); } catch {}
+        throw e;
+    }
 }
 
 function readCacheStrict() {
@@ -114,8 +137,9 @@ function readStateStrict() {
             for (const task of Object.keys(acct)) {
                 const e = acct[task];
                 if (typeof e !== "object" || e === null || Array.isArray(e)) throw new Error(`entry 非对象`);
-                if (e.status !== undefined && !OK_STATUS.has(e.status)) throw new Error(`entry status 非法: ${e.status}`);
-                if (e.attempts !== undefined && (!Number.isInteger(e.attempts) || e.attempts < 0)) throw new Error(`entry attempts 非法`);
+                if (typeof e.status !== "string" || !OK_STATUS.has(e.status)) throw new Error(`entry status 非法/缺失: ${e.status}`);
+                if (!Number.isInteger(e.attempts) || e.attempts < 0) throw new Error(`entry attempts 非法/缺失`);
+                if ((e.status === "unknown" || e.status === "attempting") && e.attempts < 1) throw new Error("unknown/attempting 缺 attempts，fail-closed");
                 if (e.ts !== undefined && (!Number.isFinite(e.ts) || e.ts < 0)) throw new Error(`entry ts 非法`);
             }
         }
@@ -263,6 +287,8 @@ async function request(method, base, urlPath, data = {}, options = {}) {
         payload.appKey = SIGN_APP_KEY;
     }
     const config = { method, url, timeout: options.timeout || 30000, validateStatus: () => true, headers };
+    /* 写/读 POST 默认禁止自动重定向重放；GET 保持默认 */
+    if (method.toUpperCase() !== "GET") config.maxRedirects = options.maxRedirects !== undefined ? options.maxRedirects : 0;
     if (method.toUpperCase() === "GET") config.params = payload; else config.data = payload;
     try {
         const res = await axios(config);
@@ -300,7 +326,9 @@ function strictTaskId(scene) {
     if (typeof scene !== "object" || scene === null || Array.isArray(scene)) return "";
     const pageParams = scene.pageParams;
     if (!Array.isArray(pageParams) || pageParams.length === 0) return "";
-    const entry = pageParams.find(v => v && v.sceneCode === "STATIC_AILIFE_SIGN_INFO") || pageParams[0];
+    const hits = pageParams.filter(v => v && v.sceneCode === "STATIC_AILIFE_SIGN_INFO");
+    if (hits.length !== 1) return "";
+    const entry = hits[0];
     if (typeof entry !== "object" || entry === null) return "";
     const mp = entry.mpSignInfo;
     if (typeof mp !== "object" || mp === null) return "";
@@ -319,22 +347,19 @@ function formatSignStatus(status = {}) {
 /* checkInStatus schema：signedToday 仅接受 boolean 或 number 0/1（不兼容任意字符串）；
    rewardSignTaskList 必须显式数组（缺失当结构缺失 FAILURE，不默认 []）。
    真实 API 形状待探针证实后再放宽。 */
-function strictSignStatus(status) {
+function strictSignStatus(status, taskId) {
     if (typeof status !== "object" || status === null || Array.isArray(status)) throw new Error("checkInStatus 非对象");
     if (!("signedToday" in status)) throw new Error("signedToday 缺失");
     const st = status.signedToday;
-    let signedToday;
-    if (st === true || st === false) signedToday = st;
-    else if (st === 0 || st === 1) signedToday = Boolean(st);
-    else throw new Error(`signedToday 类型异常: ${typeof st}`);
-    const days = Number.isInteger(status.keepSigningDays) && status.keepSigningDays >= 0 ? status.keepSigningDays : 0;
+    if (st !== true && st !== false) throw new Error(`signedToday 类型异常: ${typeof st}`);
+    if (!Number.isInteger(status.keepSigningDays) || status.keepSigningDays < 0) throw new Error("keepSigningDays 缺失/非法");
     if (!("rewardSignTaskList" in status) || !Array.isArray(status.rewardSignTaskList)) {
         throw new Error("rewardSignTaskList 缺失/非数组，结构未知 FAILURE");
     }
     for (const r of status.rewardSignTaskList) {
         if (typeof r !== "object" || r === null) throw new Error("reward 非对象");
     }
-    return { signedToday, days, rewards: status.rewardSignTaskList };
+    return { signedToday: st, days: status.keepSigningDays, rewards: status.rewardSignTaskList };
 }
 
 const summary = { accounts: 0, done: 0, already: 0, unavailable: 0, writeAttempted: 0, fail: 0, ambiguous: 0 };
@@ -625,9 +650,10 @@ class Task {
     async pointSign(pathname, data = {}, query = {}, step) {
         const url = Object.keys(query).length ? addSearch(`${POINT_BASE}${pathname}`, query) : `${POINT_BASE}${pathname}`;
         /* v11: HiVip 网关现场已证走 WEB_CN_GW header 签名（X-Sign-For + appKey），
-           body 不再带 sign/appKey；phoneLogin 等其它 WEB_CN body 签名端点不动。 */
+           body 不再带 sign/appKey；phoneLogin 等其它 WEB_CN body 签名端点不动。
+           v12: 写/读端点一律 maxRedirects=0，阻断 3xx 重放同一副作用请求。 */
         const res = await request("POST", "", url, { ...this.commonSignParams(), ...data },
-            { signType: "WEB_CN_GW", step: step || pathname });
+            { signType: "WEB_CN_GW", step: step || pathname, maxRedirects: 0 });
         if (res.status !== 200) throw reqError(step || pathname, "POST", new Error(`HTTP ${res.status}`));
         if (typeof res.data === "string") throw reqError(step || pathname, "POST", new Error("响应非JSON(HTML?)"));
         if (isTokenError(res.data)) throw reqError(step || pathname, "POST", new Error("token失效"));
@@ -661,13 +687,37 @@ class Task {
     }
     async getSceneParam(sceneCode) {
         /* 现场根因：公共 sceneParams 必须 omit accessToken（带 token 会 10s hang）；
-           不传 Authorization，payload 只含 type/sceneCode */
-        const res = await request("GET", WXTV_BASE, "/vodapptv/5.10/sceneParams/data/get",
-            { type: 2, sceneCode }, { signType: "NONE", step: "sceneParams", timeout: 10000 });
-        if (res.status !== 200) throw reqError("sceneParams", "GET", new Error(`HTTP ${res.status}`));
-        if (typeof res.data === "string") throw reqError("sceneParams", "GET", new Error("响应非JSON"));
-        if (Number(res.data?.resultCode) !== 0) throw reqError("sceneParams", "GET", new Error(`resultCode=${res.data?.resultCode}`));
-        return res.data;
+           不传 Authorization，payload 只含 type/sceneCode。
+           仅对传输瞬态(超时/网络/408/429/5xx)做有界恢复，明确业务拒绝/401/403/TLS/HTML 不重试。 */
+        const RETRYABLE_CODES = new Set(["ECONNABORTED", "ETIMEDOUT", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"]);
+        const isTransient = (e) => {
+            const code = e?.code || e?.cause?.code;
+            if (code && RETRYABLE_CODES.has(code)) return true;
+            if (code && /TLS|CERT/i.test(code)) return false;
+            return /timeout|network|socket hang up/i.test(String(e?.message || "")) && !/certificate|TLS/i.test(String(e?.message || ""));
+        };
+        let lastErr = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) await new Promise(r => setTimeout(r, 500 * attempt));
+            let res;
+            try {
+                res = await request("GET", WXTV_BASE, "/vodapptv/5.10/sceneParams/data/get",
+                    { type: 2, sceneCode }, { signType: "NONE", step: "sceneParams", timeout: 10000 });
+            } catch (e) {
+                lastErr = e;
+                if (!isTransient(e)) throw e;
+                continue;
+            }
+            if (res.status === 408 || res.status === 429 || res.status >= 500) {
+                lastErr = reqError("sceneParams", "GET", new Error(`HTTP ${res.status}`));
+                continue;
+            }
+            if (res.status !== 200) throw reqError("sceneParams", "GET", new Error(`HTTP ${res.status}`));
+            if (typeof res.data === "string") throw reqError("sceneParams", "GET", new Error("响应非JSON"));
+            if (Number(res.data?.resultCode) !== 0) throw reqError("sceneParams", "GET", new Error(`resultCode=${res.data?.resultCode}`));
+            return res.data;
+        }
+        throw lastErr || reqError("sceneParams", "GET", new Error("重试耗尽"));
     }
     async resolveTaskId() {
         if (process.env.hisense_aijia_sign_task_id) return { taskId: process.env.hisense_aijia_sign_task_id };
@@ -683,7 +733,13 @@ class Task {
         const res = await this.pointSign("/AIoTPointsMall/gw/svc/HiVip/1.0/getCheckInStatus",
             { taskId, sourceType: SOURCE_TYPE }, {}, "getCheckInStatus");
         if (String(res.code ?? "1") !== "0") throw reqError("getCheckInStatus", "POST", new Error(`code=${res.code}`));
-        return strictSignStatus(res.checkInStatus || {});
+        const st = res.checkInStatus || {};
+        if (st.taskId !== undefined && String(st.taskId) !== String(taskId)) throw new Error("checkInStatus taskId 不匹配");
+        for (const r of Array.isArray(st.rewardSignTaskList) ? st.rewardSignTaskList : []) {
+            if (r && r.customerId && this.customerId && String(r.customerId) !== String(this.customerId)) throw new Error("reward customerId 不匹配");
+            if (r && r.userId && this.customerId && String(r.userId) !== String(this.customerId)) throw new Error("reward userId 不匹配");
+        }
+        return strictSignStatus(st, taskId);
     }
 
     entry(state, taskId) {
@@ -711,72 +767,93 @@ class Task {
             this.outcome = "blocked"; this.retryable = 1; summary.fail++; return;
         }
         try {
-            const state = readStateStrict();
-            let prev = this.entry(state, taskId) || {};
-            if (prev.status === "success") { this.log("本任务本地 success，跳过写"); this.outcome = "already"; summary.done++; summary.already++; return; }
-            if (prev.status === "attempting") { this.log("上一写未确认(attempting)，fail-closed"); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return; }
+            /* 持锁内 fresh authority：写前必须重新确认未签，且与本地状态冲突时阻写 */
+            let fresh;
+            try { fresh = await this.querySignStatus(taskId); }
+            catch (e) { this.log(`持锁权威读失败，阻写: ${e.message}`); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return; }
+
+            let state, prev;
+            try { state = readStateStrict(); prev = this.entry(state, taskId) || {}; }
+            catch (e) { this.log(`state 非法，fail-closed: ${e.message}`); this.outcome = "failed"; this.retryable = 0; summary.fail++; return; }
+
+            /* 本地 success 先判冲突：权威已签则收敛，不再写；权威未签则 conflict 阻写 */
+            if (prev.status === "success") {
+                if (fresh.signedToday) { this.log("本地与权威均已签，零写"); this.outcome = "already"; summary.done++; summary.already++; return; }
+                this.log("本地 success 但权威未签，冲突阻写");
+                this.outcome = "conflict"; this.retryable = 0; summary.fail++; return;
+            }
+            if (fresh.signedToday) {
+                /* 权威已签：必须先把终态耐久落盘；落盘失败不得报 already/success */
+                try { this.setEntry(taskId, { status: "success", ts: Date.now() }); }
+                catch (e) { this.log(`权威已签但终态落盘失败，不得报成功: ${e.message}`); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return; }
+                this.log("权威已签，零写"); this.outcome = "already"; summary.done++; summary.already++; return;
+            }
+
             if (prev.status === "failed") { this.log("本任务当日已 failed，不重放"); this.outcome = "failed"; this.retryable = 0; summary.fail++; return; }
             if ((prev.attempts || 0) >= MAX_WRITES_PER_TASK) { this.log("写达硬上限"); this.outcome = "blocked"; summary.fail++; return; }
 
-            if (prev.status === "unknown") {
+            const needRecover = prev.status === "unknown" || prev.status === "attempting";
+            let recoverCount = prev.recoverCount || 0;
+            if (needRecover) {
                 const age = Date.now() - (prev.ts || 0);
                 if (age < COOLDOWN_MS) { this.log("写后未知冷却中"); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return; }
-                if ((prev.recoverCount || 0) >= MAX_RECOVER_TOTAL) { this.log("unknown 恢复次数用尽"); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return; }
-                const confirms = (prev.authoritativeConfirms || 0) + 1;
-                if (confirms < 2) {
-                    if (!this.setEntry(taskId, { status: "unknown", authoritativeConfirms: confirms, recoverCount: prev.recoverCount || 0, ts: Date.now() })) {
-                        this.outcome = "failed"; summary.fail++; return;
-                    }
-                    this.log(`写后未知，权威确认 ${confirms}/2`);
-                    this.outcome = "unknown"; this.retryable = 0; summary.fail++; return;
+                if (recoverCount >= MAX_RECOVER_TOTAL) { this.log("unknown 恢复次数用尽"); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return; }
+                if ((prev.attempts || 0) < 1) { this.log("unknown/attempting 缺 attempts，fail-closed"); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return; }
+                let ok = 0;
+                for (let i = 0; i < 2; i++) {
+                    if (i > 0) await new Promise(r => setTimeout(r, 1000));
+                    try {
+                        const st = await this.querySignStatus(taskId);
+                        if (!st.signedToday) ok++;
+                        else { this.log("恢复前权威已签，收敛 success"); this.safeSet(taskId, { status: "success", ts: Date.now() }); this.outcome = "success"; summary.done++; return; }
+                    } catch (e) { this.log(`恢复双读 ${i + 1}/2 失败: ${e.message}`); }
                 }
+                if (ok < 2) { this.log("恢复前双权威未签未达成，零写"); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return; }
+                recoverCount += 1;
             }
-            const recoverCount = prev.status === "unknown" ? (prev.recoverCount || 0) + 1 : (prev.recoverCount || 0);
-            if (!this.setEntry(taskId, { status: "attempting", taskId, attempts: (prev.attempts || 0) + 1, recoverCount, ts: Date.now() })) {
-                this.log("state 落盘失败阻写"); this.outcome = "failed"; summary.fail++; return;
+
+            try {
+                if (!this.setEntry(taskId, { status: "attempting", taskId, attempts: (prev.attempts || 0) + 1, recoverCount, ts: Date.now() })) {
+                    this.log("state 落盘失败阻写"); this.outcome = "failed"; summary.fail++; return;
+                }
+            } catch (e) {
+                this.log(`state 落盘失败阻写: ${e.message}`); this.outcome = "failed"; summary.fail++; return;
             }
             summary.writeAttempted++;
-            let res;
+            let res = null, writeErr = null;
             try {
                 res = await this.pointSign("/AIoTPointsMall/gw/svc/HiVip/1.0/checkIn",
                     { returnCheckInStatus: false, requestId: `ailife_sign-${Date.now()}-${randHex()}`, taskId, reportToGroup: 1, requestTime: String(Date.now()) },
                     { customerId: this.customerId }, "checkIn");
-            } catch (e) {
-                this.safeSet(taskId, { status: "unknown", ts: Date.now() });
-                this.log(`写后未知: ${e.message}`); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return;
+            } catch (e) { writeErr = e; }
+            /* authority-first：任何 POST 返回或异常都先权威回读 */
+            let confirmed = false, readErr = false;
+            for (let i = 0; i < 2; i++) {
+                if (i > 0) await new Promise(r => setTimeout(r, Number(process.env.HISENSE_VERIFY_BACKOFF_MS ?? 800)));
+                try { const st = await this.querySignStatus(taskId); if (st.signedToday) { confirmed = true; break; } }
+                catch (e) { readErr = true; this.log(`权威收敛读 ${i + 1}/2 失败: ${e.message}`); }
             }
-            /* v6: checkIn code0/duplicate 不直接当 success；持锁内有界权威 querySignStatus，
-               最多 2 次读（eventual consistency，短退避测试可 0）。signedToday=true 才落 success；
-               false 两次或任一异常 → unknown retry0（不是 failed，不是 success）。 */
-            const codeOk = String(res.code ?? "1") === "0";
-            const msgDup = !codeOk && /已签|重复|today/i.test(res.message || res.msg || short(res, 300));
-            if (codeOk || msgDup) {
-                this.log(codeOk ? "checkIn code0，持锁权威收敛" : `checkIn dup，持锁权威收敛: ${res.message || res.msg}`);
-                let confirmedSigned = false, anyReadErr = false;
-                for (let i = 0; i < 2; i++) {
-                    if (i > 0) await new Promise(r => setTimeout(r, Number(process.env.HISENSE_VERIFY_BACKOFF_MS ?? 800)));
-                    try {
-                        const st = await this.querySignStatus(taskId);
-                        if (st.signedToday) { confirmedSigned = true; break; }
-                    } catch (e) { anyReadErr = true; this.log(`权威收敛读 ${i + 1}/2 失败: ${e.message}`); }
-                }
-                if (confirmedSigned) {
-                    if (!this.setEntry(taskId, { status: "success", ts: Date.now() })) {
-                        this.safeSet(taskId, { status: "unknown", ts: Date.now() });
-                        this.outcome = "unknown"; this.retryable = 0; summary.fail++; return;
-                    }
-                    this.log(`✅ 权威确认已签`);
-                    this.outcome = "success"; summary.done++; return;
-                }
-                // false 两次或读异常 → unknown retry0
-                this.safeSet(taskId, { status: "unknown", ts: Date.now() });
-                this.log(`⚠️ 权威未确认（${anyReadErr ? "读异常" : "signedToday=false"}），unknown retry0`);
-                this.outcome = "unknown"; this.retryable = 0; summary.fail++; return;
+            if (confirmed) {
+                try { this.setEntry(taskId, { status: "success", ts: Date.now() }); }
+                catch (e) { this.log(`success 落盘失败: ${e.message}`); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return; }
+                this.log("✅ 权威确认已签"); this.outcome = "success"; summary.done++; return;
             }
-            const msg = res.message || res.msg || short(res, 300);
+            if (writeErr) {
+                this.safeSet(taskId, { status: "unknown", ts: Date.now() });
+                this.log(`写后未知: ${writeErr.message}`); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return;
+            }
+            if (readErr) {
+                this.safeSet(taskId, { status: "unknown", ts: Date.now() });
+                this.log("权威读异常，unknown retry0"); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return;
+            }
+            const codeOk = String(res?.code ?? "1") === "0";
+            if (codeOk) {
+                this.safeSet(taskId, { status: "unknown", ts: Date.now() });
+                this.log("checkIn code0 但权威未签，unknown retry0"); this.outcome = "unknown"; this.retryable = 0; summary.fail++; return;
+            }
+            const msg = res?.message || res?.msg || short(res, 300);
             this.safeSet(taskId, { status: "failed", ts: Date.now() });
-            this.log(`❌ 签到失败: ${msg}`);
-            this.outcome = "failed"; this.retryable = 0; summary.fail++;
+            this.log(`❌ 签到失败: ${msg}`); this.outcome = "failed"; this.retryable = 0; summary.fail++;
         } finally { releaseLock(); }
     }
 

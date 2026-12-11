@@ -19,7 +19,9 @@ RES = BASE / "result.json"
 LOCK = BASE / "request.lock"
 NOTIFY_JS = "/ql/data/scripts/smallfawn_QLScriptPublic/tools/sendNotify.js"
 WAIT_SECONDS = 540
-LOCK_STALE_SECONDS = 1500
+# 只比 worker 的 520s 子进程超时略大。原来 1500 会让一次超时后的残留锁
+# 挡住 qlall 的重试（2026-12-11 事故：lock-busy 白丢一次机会）。
+LOCK_STALE_SECONDS = 620
 
 LABELS = {
     "renewed": "续期成功",
@@ -223,9 +225,13 @@ def main():
             return 0
 
         stage = result.get("stage") or ""
-        can_retry = (status in ("needs_human_verification", "needs_manual_renewal")
-                     and stage in RETRYABLE_STAGES
-                     and attempt < MAX_ATTEMPTS_PER_DAY)
+        # worker 侧 520s 超时（worker_rc=31）多半是浏览器卡死，重启后重跑大概率能过，
+        # 单独放行，不受 RETRYABLE_STAGES 限制。
+        worker_timeout = (status == "error" and result.get("worker_rc") == 31)
+        can_retry = attempt < MAX_ATTEMPTS_PER_DAY and (
+            worker_timeout
+            or (status in ("needs_human_verification", "needs_manual_renewal")
+                and stage in RETRYABLE_STAGES))
         retry = 1 if can_retry else 0
         log("stage=%s attempt=%d/%d retryable=%d" % (
             stage, attempt, MAX_ATTEMPTS_PER_DAY, retry))

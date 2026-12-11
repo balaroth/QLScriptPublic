@@ -64,6 +64,47 @@ def _cdp_ok():
         return False
 
 
+def _cdp_deep_ok(timeout=25):
+    """
+    深探：不光看 /json/version，还真的连上去开一个临时页执行 JS。
+
+    2026-12-11 事故：Chromium 渲染进程卡死时 9222 端口照样响应
+    /json/version，老探活直接判 already-up，于是整个续期流程在一个假活
+    浏览器上白等 520 秒被 kill。这里用 playwright 连上去 evaluate 一个
+    1+1，能返回才算真活。
+
+    venv 里没有 playwright 时退回 True（只做端口探活），宁可漏判也不误杀。
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return True
+    try:
+        with sync_playwright() as p:
+            br = p.chromium.connect_over_cdp("http://127.0.0.1:9222",
+                                             timeout=timeout * 1000)
+            ctxs = br.contexts
+            ctx = ctxs[0] if ctxs else br.new_context()
+            pg = ctx.new_page()
+            try:
+                return pg.evaluate("() => 1 + 1") == 2
+            finally:
+                try:
+                    pg.close()
+                except Exception:
+                    pass
+    except Exception:
+        return False
+
+
+def _browser_restart():
+    """清失败计数后重启浏览器。卡死时 unit 仍是 active，必须 restart 而非 start。"""
+    subprocess.run(["systemctl", "reset-failed", "woiden-browser.service"],
+                   capture_output=True)
+    subprocess.run(["systemctl", "restart", "woiden-browser.service"],
+                   capture_output=True)
+
+
 def ensure_browser(wait=120):
     """
     确保常驻 Chromium 可用，返回 (是否就绪, 处置方式)。
@@ -78,16 +119,19 @@ def ensure_browser(wait=120):
     必须先清掉失败计数。这覆盖了「unit 被人手动 stop」和「进 failed」两种
     不会被 Restart=always 救回来的情况。
     """
-    if _cdp_ok():
+    port_ok = _cdp_ok()
+    if port_ok and _cdp_deep_ok():
         return True, "already-up"
-    subprocess.run(["systemctl", "reset-failed", "woiden-browser.service"], capture_output=True)
-    subprocess.run(["systemctl", "start", "woiden-browser.service"], capture_output=True)
+
+    # 端口通但 JS 执行卡住 = 渲染进程挂死（hung）；端口不通 = 进程没了（down）
+    reason = "hung" if port_ok else "down"
+    _browser_restart()
     end = time.time() + wait
     while time.time() < end:
-        if _cdp_ok():
-            return True, "restarted"
+        if _cdp_ok() and _cdp_deep_ok():
+            return True, "restarted-" + reason
         time.sleep(3)
-    return False, "not-ready"
+    return False, "not-ready-" + reason
 
 
 def write_result(out):
@@ -226,5 +270,10 @@ while True:
         # 包括 TimeoutExpired（子进程被 kill）和其它意外
         out = {"status": "error", "error": f"{type(e).__name__}: {e}",
                "nonce": nonce, "worker_rc": 31, "browser": bk_how}
+        if isinstance(e, subprocess.TimeoutExpired):
+            # 超时十有八九是浏览器卡死，顺手重启，别把烂摊子留给下一次
+            _browser_restart()
+            out["browser"] = "%s+restarted" % bk_how
+            out["error"] += " (browser restarted)"
 
     write_result(out)

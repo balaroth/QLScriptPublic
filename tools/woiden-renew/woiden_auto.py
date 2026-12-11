@@ -69,12 +69,11 @@ MANUAL_TIMEOUT = int(os.environ.get("WOIDEN_MANUAL_TIMEOUT", "120"))
 # 仅用于验证人工通道本身：跳过拼图自动判定，直接导出图片等人给答案
 FORCE_MANUAL = os.environ.get("WOIDEN_FORCE_MANUAL") == "1"
 
-# 剩余天数低于此值才真正提交续期。
-# 关键业务事实：Woiden 续期后到期日不是「原到期日 + 2 天」，而是重置为
-# 「续期当天 + 2 天的 00:00」。实测剩 3.12 天时续期，到期日反而从
+# 原 DUE_DAYS 阈值（2.0 天）已按用户要求停用：每天无条件走完整续期流程。
+# 保留这条业务事实备查：Woiden 续期后到期日不是「原到期日 + 2 天」，而是
+# 重置为「续期当天 + 2 天的 00:00」。实测剩 3.12 天时续期，到期日反而从
 # 2026-10-22 13:58 变成 2026-10-21 00:00，净损失约 1.5 天。
-# 因此每天跑一次、阈值 2.0，续期后余量约 1.75 天，刚好够次日再跑一轮。
-DUE_DAYS = 2.0
+# 所以每天续一次只会把到期日推进 1 天，不会累积，也不会损失。
 
 # ---------------------------------------------------------------------------
 # 注入到页面里执行的 JS
@@ -1468,13 +1467,13 @@ def main():
     一轮执行。所有分支都必须 return emit(...)，不允许裸 return 或静默退出。
 
     --mode check    只读状态并输出，不提交续期（用于日常巡检和故障演练）
-    --mode auto     默认。剩余天数 <= DUE_DAYS 时走完整续期流程
+    --mode auto     默认。每天都走完整续期流程（已停用剩余天数早退）
     --mode prepare  预留模式
     --force         忽略到期阈值，强制走续期
     """
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["check", "auto", "prepare"], default="auto")
-    ap.add_argument("--force", action="store_true", help="ignore due-window check")
+    ap.add_argument("--force", action="store_true", help="deprecated: due-window check removed")
     a = ap.parse_args()
     tpl = load_templates()
     ART.mkdir(parents=True, exist_ok=True)
@@ -1528,10 +1527,8 @@ def main():
                 return emit("error", stage="info", error="vps not active", status_text=info.get("status"), expiry=expiry0)
             if days is None:
                 return emit("error", stage="info", error="cannot parse expiry", raw=expiry0)
-            # 未到窗口就早退，避免每天都消耗一次 Telegram 发码和 reCAPTCHA 额度
-            if days > DUE_DAYS and not a.force:
-                tidy_tabs(ctx, {wd})
-                return emit("not_due", expiry=expiry0, days_remaining=round(days, 2))
+            # 按用户要求：每天无条件续期，不再按剩余天数早退。
+            # 原 not_due 早退逻辑已移除（每天续一次只推进 1 天，不会累积损失）。
 
             # 先把 Telegram 页面准备好，并记录「提交前已有哪些码」，后面做差集
             tg = ensure_telegram(ctx)

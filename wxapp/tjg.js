@@ -324,7 +324,9 @@ class Task {
             this.log("门禁模式：官方安全网络初始化验证通过");
         }
         if (process.env.TJG_READ_ONLY === "1") {
-            this.log(`只读验证：每日签到进度 ${before.now}/${before.daily_limit}，未发起签到写`);
+            await collectorSecureNetworkInit(`readonly-${this.index}`, false);
+            const readonlyCode = await collectorRuntimeCode(`readonly-${this.index}`);
+            this.log(`只读验证：安全网络已初始化，runtime wx_code 长度 ${readonlyCode.length}；每日签到进度 ${before.now}/${before.daily_limit}，未发起签到写`);
             return "readonly";
         }
         if (isSignTaskDone(before)) {
@@ -333,8 +335,11 @@ class Task {
         }
 
         let lastBody = null;
+        // 官方链路：安全网络在启动/会话准备阶段初始化一次；每次签到只取新鲜
+        // wx_code 并立即发出 GET /user/sign。不要在每次取码前重复初始化。
+        await collectorSecureNetworkInit(`sign-${this.index}-prep`, false);
         for (let attempt = 1; attempt <= 2; attempt++) {
-            const wxCode = await collectorSecureNetworkInit(`sign-${this.index}-${attempt}`, true);
+            const wxCode = await collectorRuntimeCode(`sign-${this.index}-${attempt}`);
             let body;
             try {
                 body = await apiRequest("GET", EP.sign, this.token, { wx_code: wxCode });
@@ -360,6 +365,7 @@ class Task {
                 cacheToken(this.account.id, "");
                 this.token = "";
                 await this.login();
+                await collectorSecureNetworkInit(`sign-${this.index}-relogin`, false);
                 continue;
             }
 

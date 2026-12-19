@@ -47,8 +47,10 @@ LABELS = {
 # 现在按 stage 区分，只放行「重跑有意义」的两类：
 #   recaptcha_v2  视觉模型判错 / 合成器挂起 / 配额抖动 —— 重跑大概率能过
 #   telegram      没等到新码 —— 重新发码有机会
-# 需要人工介入的一律不放行：login（要人重登）、stage2（数学验证码读不出）。
-RETRYABLE_STAGES = {"recaptcha_v2", "telegram", "stage1"}
+# login 于 2026-12-19 加入：登录失败现在走自动 Telegram OAuth 重登，CF 挑战
+# 和登录态抖动都是瞬时的，重跑一次大概率能过（当天就是 v2 失败后重跑成功的）。
+# 仍不放行 stage2（数学验证码读不出）这类需要人工介入的情况。
+RETRYABLE_STAGES = {"recaptcha_v2", "telegram", "stage1", "login"}
 # stage1 于 2026-11-10 加入：reCAPTCHA v3 评分是随机的，同一台机器同一 IP
 # 也可能整天被拒。woiden_auto.py 内部已对 "robot verification" 就地重试
 # 一次，这里再给 qlall 一次跨进程重试机会（重新加载页面、重新生成 token）。

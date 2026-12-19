@@ -106,10 +106,6 @@ function md5(str) {
     return crypto.createHash("md5").update(str).digest("hex");
 }
 
-function isTokenError(message) {
-    return /401|403|token|登录|授权|未登录|无效|过期|失效/i.test(String(message || ""));
-}
-
 // 幂等：服务端对重复签到的文案不止一种，"已签" 匹配不到 "已经签到过了"
 function isAlreadySigned(message) {
     return /已签|已经签|签到过|重复|already/i.test(String(message || ""));
@@ -117,6 +113,20 @@ function isAlreadySigned(message) {
 
 function isSuccess(result) {
     return SUCCESS_CODES.has(Number(result?.Code)) && result?.Success !== false;
+}
+
+const MEMBER_HTTP_STATUS = Symbol('memberHttpStatus');
+function memberReadError(summary, status) {
+    const error = new Error(summary);
+    error[MEMBER_HTTP_STATUS] = status;
+    return error;
+}
+function isMemberSessionRejected(error) {
+    const status = error?.[MEMBER_HTTP_STATUS];
+    return status === 401 || status === 403;
+}
+function reportError(error) {
+    return String(error?.message || error);
 }
 
 class Task {
@@ -225,51 +235,62 @@ class Task {
     }
 
     /** 固定头 + Sign：vendor.js:13995-14015 g() 与 14041-14049 请求头拼装 */
-    signedHeaders(extra = {}, auth = true) {
-        const appid = "815d8026-9a52-4445-a42c-a5443134232e";
-        const requestId = crypto.randomUUID ? crypto.randomUUID() : $.uuid();
-        const ticks = Date.now();
+    signedHeaders(extra = {}, auth = true, method = 'GET', url = '/', body) {
+        const u = new URL(url, API_BASE);
+        const ticks = String(Date.now()), nonce = crypto.randomUUID();
+        const payload = body === undefined ? '' : typeof body === 'string' ? body : JSON.stringify(body ?? '');
+        const canonical = [method.toUpperCase(), u.pathname, u.search.slice(1).split('&').filter(Boolean).sort().join('&'),
+            crypto.createHash('sha256').update(payload).digest('hex'), ticks, nonce].join('\n');
         const headers = {
-            "User-Agent": defaultUserAgent,
-            "Referer": `https://servicewechat.com/${MINI_APP_ID}/${PAGE_VERSION}/page-frame.html`,
-            "Accept": "*/*",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Content-Type": "application/json",
-            "requestId": requestId,
-            "AppId": appid,
-            "Ticks": String(ticks),
-            "Sign": md5(appid + ticks + requestId + "2b5c01fb-7640-401a-8188-43a13190a626"),
-            "source": "Wx",
-            "UcSource": "30",
-            "User-from": "xcx",
-            "version": "2.0.0",
-            "xweb_xhr": "1",
-            ...extra,
+            'User-Agent': defaultUserAgent, Referer: `https://servicewechat.com/${MINI_APP_ID}/101/page-frame.html`,
+            Accept: '*/*', 'Content-Type': 'application/json',
+            AppId: '5d7cb68f-57b8-4659-892b-93575c8b2f27', Ticks: ticks, Nonce: nonce, 'Sign-Version': '2',
+            Sign: crypto.createHmac('sha256', '4f9af7a9-5779-4077-8801-3267871cef61').update(canonical).digest('hex'),
+            source: 'Wx', UcSource: '30', 'User-from': 'xcx', version: '2.0.0', ...extra
         };
-        if (auth) {
-            headers.Authorization = this.token ? `Bearer ${this.token}` : "";
-            headers["X-Authorization"] = this.refreshToken ? `Bearer ${this.refreshToken}` : "";
-        }
+        if (auth) { headers.Authorization = this.token ? `Bearer ${this.token}` : ''; headers['X-Authorization'] = this.refreshToken ? `Bearer ${this.refreshToken}` : ''; }
         return headers;
     }
 
     async request(apiPath, { method = "GET", data, params, auth = true } = {}) {
+        if (params && Object.keys(params).length) throw new Error('unsigned_query_params');
         const options = {
             method,
             url: new URL(apiPath, API_BASE).toString(),
             params,
-            headers: this.signedHeaders({}, auth),
+            headers: this.signedHeaders({}, auth, method, new URL(apiPath, API_BASE).toString(), data),
+            maxRedirects: 0,
             timeout: 15000,
             validateStatus: () => true,
         };
         if (data !== undefined) options.data = data;
-        const { data: result, status, headers } = await axios.request(options);
+        const memberRead = apiPath === EP_USER_INFO && method === 'GET';
+        const authorityRead = method === 'GET' && (apiPath === EP_IS_SIGN || apiPath === EP_SIGN_LOG);
+        const authorityLabel = apiPath === EP_IS_SIGN ? '签到状态查询' : '签到日历查询';
+        let response;
+        try {
+            response = await axios.request(options);
+        } catch (error) {
+            if (memberRead) throw memberReadError('会员查询传输异常（详细响应已省略）');
+            if (authorityRead) throw new Error(`${authorityLabel}传输异常（详细响应已省略）`);
+            throw error;
+        }
+        const { data: result, status, headers } = response;
+        const httpLabel = Number.isInteger(status) && status >= 100 && status <= 599 ? `HTTP ${status}` : 'HTTP 状态未知';
+        const requestError = (raw, summary) => memberRead ? memberReadError(summary, status) : new Error(raw);
+        if (authorityRead && status !== 200) throw new Error(`${httpLabel}: ${authorityLabel}失败（服务端响应已省略）`);
+        if (authorityRead && !isSuccess(result)) throw new Error(`HTTP 200: ${authorityLabel}业务失败（服务端响应已省略）`);
         // token 会随响应头轮换：vendor.js:14052-14054
         if (headers?.["access-token"]) this.token = headers["access-token"];
         if (headers?.["x-access-token"]) this.refreshToken = headers["x-access-token"];
-        if (status === 401 || status === 403) throw new Error(`HTTP ${status}: ${result?.Message || JSON.stringify(result)}`);
-        if (status !== 200) throw new Error(`HTTP ${status}: ${JSON.stringify(result)}`);
-        if (!isSuccess(result)) throw new Error(`${result?.Code ?? ""} ${result?.Message || result?.msg || JSON.stringify(result)}`.trim());
+        if (status === 401 || status === 403) throw requestError(`HTTP ${status}: ${result?.Message || JSON.stringify(result)}`, `${httpLabel}: 会员查询被拒绝（服务端响应已省略）`);
+        if (apiPath === EP_USER_INFO && method === "GET" && status === 402) {
+            // Keep this distinct from expired credentials; never print the upstream body.
+            if (result?.code === 10018) throw new Error("HTTP 402: 10018 应用配置信息不存在（会员查询）");
+            throw new Error("HTTP 402: 会员查询被拒绝（服务端响应已省略）");
+        }
+        if (status !== 200) throw requestError(`HTTP ${status}: ${JSON.stringify(result)}`, `${httpLabel}: 会员查询失败（服务端响应已省略）`);
+        if (!isSuccess(result)) throw requestError(`${result?.Code ?? ""} ${result?.Message || result?.msg || JSON.stringify(result)}`.trim(), 'HTTP 200: 会员查询业务失败（服务端响应已省略）');
         if (this.token) this.saveCachedToken();
         return result;
     }
@@ -352,7 +373,7 @@ class Task {
             this.saveCachedToken();
             return true;
         } catch (e) {
-            if (/^HTTP (401|403):/.test(e.message)) return false;
+            if (isMemberSessionRejected(e)) return false;
             throw e;
         }
     }
@@ -419,9 +440,8 @@ class Task {
             this.saveCachedToken();
             $.log(`🌸账号[${this.index}]昵称:${this.userInfo.NickName || maskPhone(this.userInfo.Mobile) || "未知"} 积分:${this.userInfo.Point ?? "未知"}`);
         } catch (e) {
-            const message = String(e.message || e);
-            $.log(`账号[${this.index}] 查询用户失败: ${message}`);
-            if (isTokenError(message)) this.removeCachedToken();
+            $.log(`账号[${this.index}] 查询用户失败: ${reportError(e)}`);
+            if (isMemberSessionRejected(e)) this.removeCachedToken();
         }
     }
 }
@@ -432,12 +452,12 @@ class Task {
     let failed=0, wrote=false;
     for (const user of $.userList) {
         const task = new Task(user);
-        try { await task.run(); } catch(e) { failed++; $.log(`账号[${task.index}] 未完成：${String(e.message).replace(/eyJ[\w.-]+/g,'<jwt>').slice(0,160)}`); }
+        try { await task.run(); } catch(e) { failed++; $.log(`账号[${task.index}] 未完成：${reportError(e).replace(/eyJ[\w.-]+/g,'<jwt>').slice(0,160)}`); }
         wrote = wrote || task.writeAttempted;
     }
     $.log(`[QLRUN_RESULT] ${failed ? 'FAILURE' : 'SUCCESS'} accounts=${$.userList.length} failed=${failed} retryable=0 mode=${READ_ONLY ? 'readonly' : 'normal'}`);
     if (failed) process.exitCode=1;
-})().catch(e => { $.log(String(e.message).slice(0,160)); $.log('[QLRUN_RESULT] FAILURE reason=script_error retryable=0'); process.exitCode=1; }).finally(() => $.done());
+})().catch(e => { $.log(reportError(e).slice(0,160)); $.log('[QLRUN_RESULT] FAILURE reason=script_error retryable=0'); process.exitCode=1; }).finally(() => $.done());
 
 async function getNotice() {
     try {

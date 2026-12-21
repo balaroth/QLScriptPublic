@@ -30,10 +30,11 @@ const strSplitor = "#";
 const axios = require("axios");
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const READ_ONLY=process.env.STOKKE_READ_ONLY==='1'||process.env.QL_READ_ONLY==='1';
-const STATE=path.join(__dirname,'.stokke_write_state.json'),LOCK=path.join(__dirname,'.stokke_write.lock');
+const lockfile=require('proper-lockfile');
+const STATE=process.env.STOKKE_WRITE_STATE_FILE||path.join(__dirname,'.stokke_write_state.json');
 function weekKey(now=Date.now()){const d=new Date(now+28800000);const day=d.getUTCDay()||7;d.setUTCDate(d.getUTCDate()-day+1);return d.toISOString().slice(0,10)}
 function stateRead(){try{const d=JSON.parse(fs.readFileSync(STATE));if(!d||typeof d!=='object'||Array.isArray(d))throw Error('bad_state');for(const v of Object.values(d)){if(!v||!/^\d{4}-\d{2}-\d{2}$/.test(v.week)||!['attempting','unknown','success'].includes(v.status)||!Number.isInteger(v.attempts)||v.attempts<0||v.attempts>2)throw Error('bad_state_entry')}return d}catch(e){if(e.code==='ENOENT')return{};throw e}}
-function stateSave(d){if(READ_ONLY)throw Error('readonly_state_blocked');const b=Buffer.from(JSON.stringify(d)),tmp=STATE+'.tmp.'+process.pid+'.'+crypto.randomBytes(6).toString('hex');let fd;try{fd=fs.openSync(tmp,'wx',0o600);let o=0;while(o<b.length){const n=fs.writeSync(fd,b,o,b.length-o);if(!Number.isInteger(n)||n<=0||n>b.length-o)throw Error('short_write');o+=n}fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;fs.renameSync(tmp,STATE);const dir=fs.openSync(__dirname,'r');try{fs.fsyncSync(dir)}finally{fs.closeSync(dir)}if(!fs.readFileSync(STATE).equals(b))throw Error('state_readback')}finally{if(fd!==undefined)fs.closeSync(fd);if(fs.existsSync(tmp))fs.unlinkSync(tmp)}}
+function stateSave(d){if(READ_ONLY)throw Error('readonly_state_blocked');const b=Buffer.from(JSON.stringify(d)),tmp=STATE+'.tmp.'+process.pid+'.'+crypto.randomBytes(6).toString('hex');let fd;try{fd=fs.openSync(tmp,'wx',0o600);let o=0;while(o<b.length){const n=fs.writeSync(fd,b,o,b.length-o);if(!Number.isInteger(n)||n<=0||n>b.length-o)throw Error('short_write');o+=n}fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;fs.renameSync(tmp,STATE);const dir=fs.openSync(path.dirname(STATE),'r');try{fs.fsyncSync(dir)}finally{fs.closeSync(dir)}if(!fs.readFileSync(STATE).equals(b))throw Error('state_readback')}finally{if(fd!==undefined)fs.closeSync(fd);if(fs.existsSync(tmp))fs.unlinkSync(tmp)}}
 function weeklyTask(d){if(!Array.isArray(d?.taskQueryRespList))throw Error('task_list_invalid');const rows=d.taskQueryRespList.flatMap(x=>Array.isArray(x?.scoreTaskListResps)?x.scoreTaskListResps:[]).filter(x=>x?.taskId===4&&x.type===2&&x.taskName==='每周签到');if(rows.length!==1||typeof rows[0].ifFinish!=='boolean')throw Error('weekly_authority_invalid');return rows[0]}
 
 const defaultUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.31(0x18001e31) NetType/WIFI Language/zh_CN miniProgram"
@@ -59,6 +60,7 @@ class Task {
         //随机延迟5-30s 模拟人工操作
        await $.wait(Math.floor(Math.random() * 20 + 5) * 1000);
         let { data: codeRes } = await wechat.getCode(this.wcsid)
+        if (codeRes?.status!==true||typeof codeRes.data?.code!=='string'||!codeRes.data.code)throw new Error('fresh_code_invalid');
         if (codeRes.status) {
             await this.getUserToken(codeRes.data.code)
         }
@@ -88,17 +90,16 @@ class Task {
                 'Sec-Fetch-Site': 'cross-site',
                 'Sec-Fetch-Mode': 'cors',
                 'Sec-Fetch-Dest': 'empty',
-                'Referer': 'https://servicewechat.com/wxe232c36aaca3dc1a/54/page-frame.html',
+                'Referer': 'https://servicewechat.com/wxe232c36aaca3dc1a/75/page-frame.html',
                 'Accept-Language': 'zh-CN,zh;q=0.9'
             },
             data: data
         };
 
-        let {
-            data: result
-        } = await axios.request(options);
+        options.timeout=25000;options.maxRedirects=0;options.validateStatus=()=>true;
+        let {status, data: result} = await axios.request(options);
 
-        if (result?.code === 200 && typeof result.data?.token === 'string' && result.data.token) {
+        if (status===200 && result?.code === 200 && typeof result.data?.token === 'string' && result.data.token) {
             this.token = result.data.token;
             $.log(`🌸账号[${this.index}] 获取用户Token成功`);
         } else {
@@ -117,14 +118,13 @@ class Task {
                 'Sec-Fetch-Site': 'cross-site',
                 'Sec-Fetch-Mode': 'cors',
                 'Sec-Fetch-Dest': 'empty',
-                'Referer': 'https://servicewechat.com/wxe232c36aaca3dc1a/54/page-frame.html',
+                'Referer': 'https://servicewechat.com/wxe232c36aaca3dc1a/75/page-frame.html',
                 'Accept-Language': 'zh-CN,zh;q=0.9'
             }
         }
-        let {
-            data: result
-        } = await axios.request(options);
-        if (result?.code === 200 && Number.isFinite(result.data?.integral)) {
+        options.timeout=25000;options.maxRedirects=0;options.validateStatus=()=>true;
+        let {status, data: result} = await axios.request(options);
+        if (status===200 && result?.code === 200 && Number.isFinite(result.data?.integral)) {
             this.points=result.data.integral;
             $.log(`🌸账号[${this.index}] 积分[${this.points}]`);
         } else {
@@ -133,17 +133,27 @@ class Task {
     }
 
     async queryWeeklyTask() {
-        const {data:r}=await axios.request({method:'GET',url:'https://www.stokkeshop.cn/api/front/integral-task/queryTaskList',headers:{'Authori-zation':this.token,'Content-Type':'application/json','User-Agent':defaultUserAgent},timeout:15000});
-        if(r?.code!==200)throw new Error('weekly_query_rejected');
+        let response;
+        try {
+            response=await axios.request({method:'GET',url:'https://www.stokkeshop.cn/api/front/integral-task/queryTaskList',headers:{'Authori-zation':this.token,'Content-Type':'application/json','User-Agent':defaultUserAgent},timeout:15000,maxRedirects:0,validateStatus:()=>true});
+        } catch (_) {
+            throw new Error('weekly_query_transport_error');
+        }
+        const {status,data:r}=response;
+        if(status!==200||r?.code!==200)throw new Error('weekly_query_rejected');
         return weeklyTask(r.data);
     }
     async doSign() {
         // 已完成只能由官方任务列表确认；重复请求文案不构成签到成功。
         const before=await this.queryWeeklyTask();
+        if(READ_ONLY){
+            this.outcome=before.ifFinish?'already':'readonly';
+            $.log(before.ifFinish?'✅ 本周已签到（服务端任务记录）':'🔒 本周未签，只读模式不发签到');
+            return;
+        }
         if(before.ifFinish){this.outcome='already';$.log('✅ 本周已签到（服务端任务记录），不重复请求');return;}
-        if(READ_ONLY){this.outcome='readonly';$.log('🔒 本周未签，只读模式不发签到');return;}
-        let fd;
-        try{fd=fs.openSync(LOCK,'wx',0o600)}catch(e){throw new Error('concurrent_or_stale_lock');}
+        let lockCompromised=false,release;
+        try{release=await lockfile.lock(STATE,{realpath:false,retries:0,stale:120000,update:5000,onCompromised:()=>{lockCompromised=true}})}catch(e){throw new Error('weekly_lock_busy');}
         try{
             const checked=await this.queryWeeklyTask();
             if(checked.ifFinish){this.outcome='already';return;}
@@ -152,26 +162,46 @@ class Task {
             const attempts=previous?.attempts||0;
             if(previous){
                 if(previous.status==='success'||attempts>=2)throw new Error('weekly_write_limit');
+                if(attempts!==1||!['unknown','attempting'].includes(previous.status))throw new Error('weekly_history_not_recoverable');
                 const age=Date.now()-Date.parse(previous.lastAttemptAt||'');
                 if(!Number.isFinite(age)||age<1800000)throw new Error('weekly_unknown_cooldown');
                 const a=await this.queryWeeklyTask();await $.wait(3000);const b=await this.queryWeeklyTask();
                 if(a.ifFinish||b.ifFinish){this.outcome='already';all[key]={...previous,status:'success',confirmedAt:new Date().toISOString()};stateSave(all);return;}
             }
+            if(lockCompromised)throw new Error('weekly_lock_compromised');
             all[key]={week,status:'attempting',attempts:attempts+1,lastAttemptAt:new Date().toISOString()};
             stateSave(all);
             this.writeAttempted=1;
-            let writeError=null;
-            try{await axios.request({method:'POST',url:'https://www.stokkeshop.cn/api/front/integral-task/finishWeekSign',headers:{'Authori-zation':this.token,'Content-Type':'application/json','User-Agent':defaultUserAgent},data:{},timeout:15000});}catch(e){writeError=e;}
+            let writeReply='transport_unknown';
+            try {
+                const response=await axios.request({method:'POST',url:'https://www.stokkeshop.cn/api/front/integral-task/finishWeekSign',headers:{'Authori-zation':this.token,'Content-Type':'application/json','User-Agent':defaultUserAgent},data:{},timeout:15000,maxRedirects:0,validateStatus:()=>true});
+                const status=response?.status, code=response?.data?.code;
+                if (status===200) {
+                    writeReply=code===200?'reply_200_200':Number.isInteger(code)&&code>=0&&code<=9999?'reply_business_'+code:'reply_body_unrecognized';
+                } else if (Number.isInteger(status)&&status>=100&&status<=599) {
+                    writeReply='reply_http_'+status;
+                } else {
+                    writeReply='reply_http_unrecognized';
+                }
+            } catch (e) {
+                const status=e?.response?.status;
+                if (Number.isInteger(status)&&status>=100&&status<=599)writeReply='reply_http_'+status;
+            }
             // 每次已发出的写均先查询权威状态，响应码/重复文案不直接判成功。
-            let confirmed=false;
+            let confirmed=false, observedUnsigned=false, readFailures=0;
             for(const delay of [0,1000,3000]){
                 if(delay)await $.wait(delay);
-                try{if((await this.queryWeeklyTask()).ifFinish){confirmed=true;break;}}catch(e){}
+                try{if((await this.queryWeeklyTask()).ifFinish){confirmed=true;break;}observedUnsigned=true;}catch(e){readFailures++;}
             }
             all[key]={...all[key],status:confirmed?'success':'unknown',...(confirmed?{confirmedAt:new Date().toISOString()}:{})};stateSave(all);
-            if(!confirmed)throw new Error(writeError?'weekly_write_unknown':'weekly_unconfirmed');
+            if(!confirmed){
+                const authority=observedUnsigned?(readFailures?'incomplete':'unsigned'):'unavailable';
+                const kind=writeReply==='reply_200_200'&&authority==='unsigned'?'weekly_unconfirmed':'weekly_write_unknown';
+                $.log(`Stokke 签到回执: reply=${writeReply} authority=${authority}`);
+                throw new Error(kind);
+            }
             this.outcome='success';$.log('✅ 本周签到已由服务端任务记录确认');
-        }finally{try{fs.closeSync(fd)}finally{fs.unlinkSync(LOCK)}}
+        }finally{if(release)await release()}
     }
 }
 

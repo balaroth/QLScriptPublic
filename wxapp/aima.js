@@ -22,7 +22,7 @@ const WRITE_STATE_FILE = process.env.AIMA_WRITE_STATE_FILE || path.join(__dirnam
 const READ_ONLY = process.env.AIMA_READ_ONLY === "1";
 const MAX_RECOVERY_WRITES = 1;       // 当日除首次外，最多一次恢复写
 const HARD_TOTAL_WRITES = 2;         // 当日总写硬上限（首次+恢复）
-const COOLDOWN_MS = Number(process.env.AIMA_RECOVERY_COOLDOWN_MS || 30 * 60 * 1000);
+const COOLDOWN_MS = Math.max(30 * 60 * 1000, Number(process.env.AIMA_RECOVERY_COOLDOWN_MS) || 30 * 60 * 1000);
 const USER_AGENT =
   "Mozilla/5.0 (Linux; Android 11; Xiaomi Pad 5 Build/RKQ1.200826.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/107.0.0.0 Mobile Safari/537.36 XWEB/0 MMWEBSDK/20240404 MicroMessenger/8.0.49.2600(0x28003134) WeChat/arm64 Weixin NetType/WIFI Language/zh_CN ABI/arm64 MiniProgramEnv/android";
 
@@ -59,30 +59,43 @@ class WriteUnknownError extends Error { constructor(msg) { super(msg); this.retr
 
 // ================== 共享文件锁（cache/state 跨账号互斥） ==================
 // openSync(wx) 独占创建；EEXIST → null（fail-closed）；fd finally 关；绝不删外来锁。
-function sharedLock(name) {
-  const f = path.join(path.dirname(WRITE_STATE_FILE), name);
-  let fd = null;
+function exclusiveFileLock(file) {
+  let fd = null, owned = null;
+  const release = () => {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} fd = null; }
+    if (owned) { try { const cur = fs.lstatSync(file); if (cur.ino === owned.ino && cur.dev === owned.dev) fs.unlinkSync(file); } catch (_) {} }
+  };
   try {
-    fd = fs.openSync(f, "wx");
-    fs.writeSync(fd, `pid=${process.pid}\n`);
-    const rel = () => { try { if (fd !== null) fs.closeSync(fd); } catch (_) {} try { fs.unlinkSync(f); } catch (_) {} };
-    return rel;
-  } catch (e) {
-    try { if (fd !== null) fs.closeSync(fd); } catch (_) {}
-    return null; // EEXIST 或锁异常 → 竞争/不可用，fail-closed
-  }
+    fd = fs.openSync(file, 'wx', 0o600); owned = fs.fstatSync(fd);
+    const bytes = Buffer.from(`pid=${process.pid}\n`);
+    for (let n = 0; n < bytes.length;) { const wrote = fs.writeSync(fd, bytes, n, bytes.length-n); if (!Number.isInteger(wrote) || wrote <= 0) throw Error('lock_short_write'); n += wrote; }
+    return release;
+  } catch (_) { release(); return null; }
 }
+function sharedLock(name) { return exclusiveFileLock(path.join(path.dirname(WRITE_STATE_FILE), name)); }
 
 // ================== 原子 JSON 落盘 + 回读 ==================
 function atomicWriteJson(file, obj) {
-  const tmp = `${file}.${process.pid}.tmp`;
+  const bytes = Buffer.from(JSON.stringify(obj, null, 2));
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+  let fd = null, dir = null;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
+    fd = fs.openSync(tmp, 'wx', 0o600);
+    for (let offset = 0; offset < bytes.length;) {
+      const count = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+      if (!Number.isInteger(count) || count <= 0) throw Error('state_short_write');
+      offset += count;
+    }
+    fs.fsyncSync(fd); fs.closeSync(fd); fd = null;
     fs.renameSync(tmp, file);
+    dir = fs.openSync(path.dirname(file), 'r'); fs.fsyncSync(dir); fs.closeSync(dir); dir = null;
+    if (!fs.readFileSync(file).equals(bytes)) throw Error('state_readback_mismatch');
     return true;
-  } catch (e) {
-    try { fs.unlinkSync(tmp); } catch (_) {}
-    return false;
+  } catch (e) { return false; }
+  finally {
+    if (fd !== null) try { fs.closeSync(fd); } catch (_) {}
+    if (dir !== null) try { fs.closeSync(dir); } catch (_) {}
+    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
   }
 }
 
@@ -96,6 +109,7 @@ function readCacheRaw() {
   } catch (e) { return {}; }
 }
 function updateCachedToken(account, token) {
+  if (READ_ONLY) return;
   if (!account || !token || isToken(account)) return;
   const rel = sharedLock("aima_shared_cache.lock");
   if (!rel) { $.log("⚠️ 缓存锁竞争，跳过本次缓存写（保留他人锁）"); return; }
@@ -125,6 +139,7 @@ function readStateAll() {
 }
 // 持共享锁全程：读盘→merge→rename→回读
 function recordState(account, activityId, entry) {
+  if (READ_ONLY) throw Error("readonly_state_write_forbidden");
   const k = stateKey(account, activityId);
   const rel = sharedLock("aima_shared_state.lock");
   if (!rel) throw new WriteUnknownError("共享状态锁竞争，已阻写（保留他人锁）");
@@ -158,19 +173,30 @@ function buildHeaders(token = "") {
     "App-Id": APP_ID, "Time-Stamp": timestamp, "TraceLog-Id": traceLogId,
     "Access-Token": token, Sign: md5(signStr).toLowerCase(),
     "content-type": "application/json", charset: "utf-8",
-    Referer: "https://servicewechat.com/wx2dcfb409fd5ddfb4/227/page-frame.html",
+    Referer: "https://servicewechat.com/wx2dcfb409fd5ddfb4/234/page-frame.html",
     "User-Agent": USER_AGENT,
   };
 }
 
 async function request(method, url, token, options = {}) {
-  const res = await axios({ method, url, headers: buildHeaders(token), timeout: 15000, validateStatus: () => true, ...options });
-  const newToken = getResponseToken(res.headers);
-  if (newToken && options.account && res.status === 200 && res.data?.code === 200) {
-    options.onToken?.(newToken);
-    try { updateCachedToken(options.account, newToken); } catch (e) { /* cache 写失败不阻断读路径 */ }
+  // Only member/discovery/authority reads may recover a transient connection reset.
+  // Authentication and sign:join are always single-send with no redirect.
+  const pureRead = String(method).toLowerCase() === 'get' || /\/(locations:search|sign:search)$/.test(url);
+  for (let attempt = 0; ; attempt++) {
+    let res;
+    try { res = await axios({ method, url, headers: buildHeaders(token), timeout: 15000,
+      ...options, maxRedirects: 0, validateStatus: () => true }); }
+    catch (e) {
+      if (!pureRead || attempt >= 1 || !['ECONNRESET','ETIMEDOUT','ECONNABORTED','EAI_AGAIN'].includes(e.code)) throw e;
+      await new Promise(r => setTimeout(r, 1000)); continue;
+    }
+    const newToken = getResponseToken(res.headers);
+    if (newToken && options.account && res.status === 200 && res.data?.code === 200) {
+      options.onToken?.(newToken);
+      if (!READ_ONLY) updateCachedToken(options.account, newToken);
+    }
+    return res;
   }
-  return res;
 }
 
 async function getWxCode(account, attempt = 1) {
@@ -276,27 +302,19 @@ async function discoverAndAuthoritative(account, token, onToken) {
   if (ss !== 0 && ss !== 1) {
     throw new BizError(`权威查 signStatus 非法: ${short(searchRes.data?.content)}`, { retryable: false });
   }
+  if (String(searchRes.data.content.activityId) !== String(activity.activityId)) throw Error("authority_activity_mismatch");
   return { activity, signed: ss === 1 };
 }
 
 // ================== 主签到（带防重放状态机 + 同账号动作独占锁） ==================
 // 同账号动作锁：openSync(wx) 独占创建；EEXIST → 他进程在跑本账号，零写不删锁。
 function acctLock(account) {
-  const h = crypto.createHash("sha1").update(String(account)).digest("hex").slice(0, 12);
-  const f = path.join(path.dirname(WRITE_STATE_FILE), `aima_sign_${h}.lock`);
-  let fd = null;
-  try {
-    fd = fs.openSync(f, "wx");
-    fs.writeSync(fd, `pid=${process.pid}\n`);
-    const rel = () => { try { if (fd !== null) fs.closeSync(fd); } catch (_) {} try { fs.unlinkSync(f); } catch (_) {} };
-    return rel;
-  } catch (e) {
-    try { if (fd !== null) fs.closeSync(fd); } catch (_) {}
-    return null; // EEXIST 或锁异常 → 他进程在跑，fail-closed 零写
-  }
+  const h = crypto.createHash('sha1').update(String(account)).digest('hex').slice(0,12);
+  return exclusiveFileLock(path.join(path.dirname(WRITE_STATE_FILE), `aima_sign_${h}.lock`));
 }
 
 async function signIn(account, index) {
+  if (READ_ONLY) return signInLocked(account, index);
   const rel = acctLock(account);
   if (!rel) { $.log(`⚠️ 账号【${index}】他进程持同账号锁，本次零写不删`); throw new WriteUnknownError("他进程持锁，本进程零写收敛"); }
   try {
@@ -314,7 +332,7 @@ async function signInLocked(account, index) {
       const cache = readCacheRaw();
       const cachedToken = cache[v]?.token;
       if (cachedToken && await validateToken(v, cachedToken)) { token = cachedToken; }
-      else { token = await loginByCode(v); freshLogin = true; }
+      else { if (READ_ONLY) throw Error("readonly_requires_valid_cached_login"); token = await loginByCode(v); freshLogin = true; }
     }
   }
   const setToken = (t) => { token = t; };
@@ -336,141 +354,51 @@ async function signInLocked(account, index) {
   const activityId = activity.activityId;
   $.log(`🎯 账号【${index}】活动: ${activity.activityName || activity.name || "未命名"}（${activityId}）`);
 
-  let st = stateFor(account, activityId);
-  // Legacy key 迁移安全：读旧 account-only 键，不可借新键 fresh 写消除未知
-  let legacy = null;
-  try {
-    const all = readStateAll();
-    const l = all[String(account)];
-    if (l && l.date === chinaToday()) legacy = l;
-  } catch (_) {}
-  if (legacy) {
-    if (!st) {
-      // 新键无记录：检查 legacy
-      if (legacy.activityId && legacy.activityId === activityId) {
-        // 旧 entry.activityId 与当前一致：视为同活动，合并沿用
-        st = legacy;
-        $.log(`♻️ 账号【${index}】沿用 legacy 同活动状态(${legacy.outcome})`);
-      } else if (!legacy.activityId && (legacy.outcome === "unknown" || legacy.outcome === "attempting")) {
-        // 旧 unknown 无 activityId：不可证无关，保守失败
-        throw new BizError(`legacy 未知状态无 activityId，保守失败不借新键消除`, { retryable: false });
-      }
-      // legacy.activityId 明确不同 → 保留旧 entry，新活动独立进行
-    }
-  }
-  if (st && st.outcome === "success") {
-    $.log(`✅ 账号【${index}】今日已签到（活动 ${activityId}）`);
-    return;
-  }
-
-  if (signed) {
-    recordState(account, activityId, { outcome: "success", attempts: Number(st?.attempts || 0), authChecks: 0, lastAttemptAt: new Date().toISOString() });
-    $.log(`✅ 账号【${index}】今日已签到（权威确认）`);
-    return;
-  }
-
-  // 已有 unknown/attempting 残留（按 activityId 隔离）
-  if (st && (st.outcome === "unknown" || st.outcome === "attempting")) {
-    const last = Date.parse(st.lastAttemptAt || "") || 0;
-    const attempts = Number(st.attempts || 0);
-    // 重新登录 → 重置 authChecks（activityChanged 已由键隔离天然成立）
-    if (freshLogin) {
-      recordState(account, activityId, { authChecks: 1 });
-      $.log(`🔄 账号【${index}】重新登录，authChecks 重算 1`);
-      return;
-    }
-    let authChecks = Number(st.authChecks || 0) + 1;
-    if (attempts >= HARD_TOTAL_WRITES) {
-      recordState(account, activityId, { authChecks });
-      $.log(`⛔ 账号【${index}】当日写已达硬上限${HARD_TOTAL_WRITES}，停止`);
-      throw new WriteUnknownError(`当日写已达硬上限${HARD_TOTAL_WRITES}，只读收敛`);
-    }
-    if (Date.now() - last < COOLDOWN_MS) {
-      recordState(account, activityId, { authChecks });
-      $.log(`⏳ 账号【${index}】写后未知冷却中（${authChecks}/2 权威未签），只读等待`);
-      throw new WriteUnknownError(`写后未知冷却中，只读收敛(${authChecks}/2)`);
-    }
-    if (authChecks < 2) {
-      recordState(account, activityId, { authChecks });
-      $.log(`👁️ 账号【${index}】冷却过但权威未签仅 ${authChecks}/2，本进程只读收敛`);
-      throw new WriteUnknownError(`权威未签仅 ${authChecks}/2，只读收敛`);
-    }
-    $.log(`🔁 账号【${index}】冷却+连续两次权威未签，允许当日唯一恢复写`);
-  } else if (st && st.outcome === "failed") {
-    // 业务失败终态：不重放，只读收敛
-    $.log(`⛔ 账号【${index}】前序业务失败，本进程不重写`);
-    throw new WriteUnknownError("前序业务失败终态，只读收敛");
-  } else {
-    // 首次：authChecks 从 0 开始
-    if (READ_ONLY) {
-      $.log(`👁️ READ_ONLY=1，跳过 sign:join（权威未签但只读模式）`);
-      return;
-    }
-    recordState(account, activityId, { outcome: "attempting", attempts: Number(st?.attempts || 0) + 1, authChecks: 0, lastAttemptAt: new Date().toISOString() });
-    await doJoin(account, index, activityId, token, setToken, st);
-    return;
-  }
-
   if (READ_ONLY) {
-    $.log(`👁️ READ_ONLY=1，跳过 sign:join`);
+    $.log(signed ? '今日已签到（官方确认，READ_ONLY零写）' : '权威未签，READ_ONLY零写');
     return;
   }
-
-  // 恢复写：attempts 已在 state 里，+1
-  recordState(account, activityId, { outcome: "attempting", attempts: Number(st.attempts || 0) + 1, authChecks: 0, lastAttemptAt: new Date().toISOString() });
+  let st = stateFor(account, activityId);
+  const all = readStateAll(), legacy = all[String(account)];
+  if (!st && legacy?.date === chinaToday()) {
+    if (String(legacy.activityId) === String(activityId)) st = legacy;
+    else if (!legacy.activityId && ['unknown','attempting'].includes(legacy.outcome)) throw Error('legacy_unknown_without_activity');
+  }
+  if (st && (!Number.isInteger(st.attempts) || st.attempts < 0 || st.attempts > HARD_TOTAL_WRITES ||
+      !['success','failed','unknown','attempting'].includes(st.outcome))) throw Error('write_state_entry_schema');
+  if (signed) { $.log('今日已签到（权威确认，零写）'); return; }
+  if (st?.outcome === 'success') throw Error('saved_success_conflicts_with_authority');
+  if (st?.attempts >= HARD_TOTAL_WRITES) throw new WriteUnknownError('当日写已达上限，权威仍未签');
+  if (st?.attempts === 1) {
+    if (!['unknown','attempting'].includes(st.outcome)) throw new WriteUnknownError('前序确定业务失败，不重放');
+    const last = Date.parse(st.lastAttemptAt);
+    if (!Number.isFinite(last) || Date.now() - last < COOLDOWN_MS) throw new WriteUnknownError('未知写冷却中');
+    await new Promise(r => setTimeout(r, 1000));
+    const second = await discoverAndAuthoritative(account, token, setToken);
+    if (second.skip || String(second.activity.activityId) !== String(activityId)) throw Error('recovery_activity_changed');
+    if (second.signed) { $.log('今日已签到（第二次权威确认，零写）'); return; }
+  }
+  recordState(account, activityId, { outcome: 'attempting', attempts: (st?.attempts || 0) + 1,
+    authChecks: 0, lastAttemptAt: new Date().toISOString() });
   await doJoin(account, index, activityId, token, setToken, st);
 }
 
 async function doJoin(account, index, activityId, token, setToken, st) {
-  $.log(`⏳ 账号【${index}】正在签到...`);
-  let joinRes;
-  try {
-    joinRes = await request("post", `${WXCLIENT_URL}/mkt/activities/sign:join`, token,
-      { data: { activityId, activitySceneId: null }, account, onToken: setToken });
-  } catch (e) {
-    recordState(account, activityId, { outcome: "unknown", lastAttemptAt: new Date().toISOString() });
-    throw new WriteUnknownError(`签到写出网异常，已置 unknown 只读收敛: ${e.message}`);
+  let joinRes, transportError;
+  try { joinRes = await request('post', `${WXCLIENT_URL}/mkt/activities/sign:join`, token,
+    { data: { activityId, activitySceneId: null }, account, onToken: setToken }); }
+  catch (e) { transportError = e; }
+  let verifyRes;
+  try { verifyRes = await request('post', `${WXCLIENT_URL}/mkt/activities/sign:search`, token,
+    { data: { activityId }, account, onToken: setToken }); } catch (_) {}
+  const content = verifyRes?.data?.content;
+  if (verifyRes?.status === 200 && verifyRes?.data?.code === 200 && content?.signStatus === 1 &&
+      String(content.activityId) === String(activityId)) {
+    recordState(account, activityId, { outcome: 'success', confirmedAt: new Date().toISOString() });
+    $.log(`账号【${index}】签到成功且官方后验已签`); return;
   }
-
-  // 写后分类：5xx/HTML/坏 JSON → unknown retryable=0，绝不 failed 重放
-  const raw = typeof joinRes.data === "string" ? joinRes.data : null;
-  if (joinRes.status >= 500 || joinRes.status === 0 || raw) {
-    recordState(account, activityId, { outcome: "unknown", lastAttemptAt: new Date().toISOString() });
-    throw new WriteUnknownError(`签到写返回非预期(HTTP ${joinRes.status})，已置 unknown 只读收敛`);
-  }
-  if (joinRes.status !== 200 || !joinRes.data || typeof joinRes.data !== "object") {
-    recordState(account, activityId, { outcome: "unknown", lastAttemptAt: new Date().toISOString() });
-    throw new WriteUnknownError(`签到写响应非 JSON(HTTP ${joinRes.status})，已置 unknown 只读收敛`);
-  }
-
-  if (joinRes.data.code === 200) {
-    let verifyRes;
-    try {
-      verifyRes = await request("post", `${WXCLIENT_URL}/mkt/activities/sign:search`, token,
-        { data: { activityId }, account, onToken: setToken });
-    } catch (e) {
-      recordState(account, activityId, { outcome: "unknown", lastAttemptAt: new Date().toISOString() });
-      throw new WriteUnknownError(`写后验求出网异常，已置 unknown: ${e.message}`);
-    }
-    const ss = verifyRes.data?.content?.signStatus;
-    const verified = verifyRes.status === 200 && verifyRes.data?.code === 200 && ss === 1;
-    if (!verified) {
-      recordState(account, activityId, { outcome: "unknown", lastAttemptAt: new Date().toISOString() });
-      throw new WriteUnknownError(`签到接口返回成功但后验未确认，已置 unknown 只读收敛`);
-    }
-    recordState(account, activityId, { outcome: "success", lastAttemptAt: new Date().toISOString() });
-    const point = joinRes.data.content?.point || joinRes.data.content?.points || 0;
-    $.log(`🎉 账号【${index}】签到成功且后验已签！${point ? `获得 ${point} 积分` : ""}`);
-  } else if (typeof joinRes.data.code !== "number") {
-    // 200 但无 code 字段 → 未知结构，unknown 不重放
-    recordState(account, activityId, { outcome: "unknown", lastAttemptAt: new Date().toISOString() });
-    throw new WriteUnknownError(`签到写响应缺 code 字段，未知结构只读收敛`);
-  } else {
-    const body = joinRes.data;
-    recordState(account, activityId, { outcome: "failed", lastAttemptAt: new Date().toISOString() });
-    const err = new BizError(`签到业务失败: HTTP ${joinRes.status} ${short(body)}`, { retryable: false, terminal: true });
-    throw err;
-  }
+  recordState(account, activityId, { outcome: 'unknown' });
+  throw new WriteUnknownError(`签到写后未确认，保留unknown不重放${transportError ? ':' + transportError.code : ''}`);
 }
 
 // ================== 主函数 ==================
@@ -484,7 +412,6 @@ async function doJoin(account, index, activityId, token, setToken, st) {
   if (accounts.length === 0) {
     console.log("[QLRUN_RESULT] FAILURE reason=no-account retryable=0");
     process.exitCode = 1;
-    $.done();
     return;
   }
   console.log(`共找到${accounts.length}个账号`);
@@ -518,4 +445,7 @@ async function doJoin(account, index, activityId, token, setToken, st) {
     console.log(`[QLRUN_RESULT] FAILURE reason=entry-exception retryable=0`);
     console.log(e && e.message || e);
   })
-  .finally(() => $.done());
+  .finally(async () => {
+    if (process.exitCode === 1) { await $.sendMsg(); return; }
+    await $.done();
+  });

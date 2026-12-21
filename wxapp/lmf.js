@@ -41,14 +41,14 @@ const WeChatServer = require("./wcs.js");
 
 const ckName = "lmf";
 const MINI_APP_ID = "wx6fcde446296d9588";
-const PAGE_VERSION = "320";
+const PAGE_VERSION = "395";
 const API_BASE = "https://lmf.lvmifo.com/api";
 const API_VERSION = "v1.0.0";
 const APP_ID = "75762944";
 const APP_SECRET = "ZNsLuCwAnnrDuQuyvTQcGpthsmASHSeG";
 const RAND_STR = "lv_mi_feng_uni_app";
 const ACCESS_TTL_MS = 2 * 3600 * 1000; // access-token 缓存 2 小时
-const TOKEN_CACHE_FILE = path.join(__dirname, "lmf_token_cache.json");
+const TOKEN_CACHE_FILE = process.env.LMF_TOKEN_CACHE_FILE || path.join(__dirname, "lmf_token_cache.json");
 const ACCESS_KEY = "__access__";
 const UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -65,6 +65,83 @@ const wechat = new WeChatServer({
     appid: MINI_APP_ID,
     auth: process.env.wx_auth || "",
 });
+
+// 每次签到先读官方状态；GET 奖励接口也属于写。结果未知只读收敛，不靠文案判成功。
+const properLock = require('proper-lockfile');
+const READ_ONLY = process.env.LMF_READ_ONLY === '1';
+const WRITE_STATE_FILE = process.env.LMF_WRITE_STATE_FILE || path.join(__dirname, 'lmf_write_state.json');
+function today() { return new Date(Date.now() + 28800000).toISOString().slice(0, 10); }
+function stateRead() {
+    if (!fs.existsSync(WRITE_STATE_FILE)) return {};
+    const s = JSON.parse(fs.readFileSync(WRITE_STATE_FILE, 'utf8'));
+    if (!s || typeof s !== 'object' || Array.isArray(s)) throw Error('write_state_schema');
+    return s;
+}
+function durableState(s) {
+    const bytes = Buffer.from(JSON.stringify(s, null, 2));
+    const tmp = `${WRITE_STATE_FILE}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+    let fd = null, dir = null;
+    try {
+        fd = fs.openSync(tmp, 'wx', 0o600);
+        let offset = 0;
+        while (offset < bytes.length) {
+            const count = fs.writeSync(fd, bytes, offset, bytes.length-offset);
+            if (!Number.isInteger(count) || count <= 0) throw Error('write_state_short_write');
+            offset += count;
+        }
+        fs.fsyncSync(fd); fs.closeSync(fd); fd = null;
+        fs.renameSync(tmp, WRITE_STATE_FILE);
+        dir = fs.openSync(path.dirname(WRITE_STATE_FILE), 'r');
+        fs.fsyncSync(dir); fs.closeSync(dir); dir = null;
+        if (!fs.readFileSync(WRITE_STATE_FILE).equals(bytes)) throw Error('write_state_readback');
+    } finally {
+        if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
+        if (dir !== null) { try { fs.closeSync(dir); } catch (_) {} }
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    }
+}
+async function confirmedSign(task) {
+    if (READ_ONLY) {
+        const before = await task.authority();
+        task.log(before.signed ? '今日已签到（官方状态确认，零写）' : '官方状态未签 [READ_ONLY]，零写');
+        return;
+    }
+    let compromised = null;
+    const release = await properLock.lock(WRITE_STATE_FILE, { realpath: false, retries: 0, stale: 120000, update: 2000,
+        onCompromised: e => { compromised = e; } });
+    try {
+        const key = crypto.createHash('sha256').update(`${task.account.openid}::daily-sign`).digest('hex');
+        const states = stateRead(), entry = states[key];
+        let st = entry && entry.date === today() ? entry : null;
+        if (st && (!['attempting','unknown','failed','success'].includes(st.status) || !Number.isInteger(st.attempts) || st.attempts < 0 || st.attempts > 2)) throw Error('write_state_entry_schema');
+        let before = await task.authority(true);
+        if (before.signed) { task.log('今日已签到（官方状态确认，零写）'); return; }
+        if (st && st.status === 'success') throw Error('authority_conflicts_with_saved_success');
+        if (st && st.attempts >= 2) throw Error('write_result_unknown_two_attempts_authority_unsigned');
+        if (st && st.attempts === 1) {
+            if (!['attempting','unknown'].includes(st.status) && !(st.status==='failed' && st.recoverable===true)) throw Error('previous_write_rejected_authority_unsigned');
+            const last = Date.parse(st.startedAt);
+            if (!Number.isFinite(last) || Date.now()-last < 1800000) throw Error('write_result_unknown_cooling');
+            await new Promise(r=>setTimeout(r, 1000));
+            before = await task.authority();
+            if (before.signed) { task.log('今日已签到（双读官方确认，零写）'); return; }
+        }
+        if (compromised) throw compromised;
+        const startedAt = new Date().toISOString();
+        st = { date: today(), attempts: (st?.attempts || 0)+1, status: 'attempting', startedAt };
+        states[key] = st; durableState(states);
+        if (compromised) throw compromised;
+        let writeResponse, writeError;
+        try { writeResponse = await task.sendSignOnce(); } catch (e) { writeError = e; }
+        let after;
+        try { after = await task.authority(); } catch (_) {}
+        st.status = after?.signed === true ? 'success' : 'unknown';
+        st.confirmedAt = after?.signed === true ? new Date().toISOString() : null;
+        durableState(states);
+        if (st.status !== 'success') throw Error(`sign_receipt_unknown_authority_not_signed${writeError ? '_transport' : ''}`);
+        task.log('签到成功，官方状态后验已签');
+    } finally { await release(); }
+}
 
 function readCache() {
     try { if (!fs.existsSync(TOKEN_CACHE_FILE)) return {}; return JSON.parse(fs.readFileSync(TOKEN_CACHE_FILE, "utf8")) || {}; } catch (e) { return {}; }
@@ -117,10 +194,10 @@ async function fetchAccessToken() {
     const body = { app_id: APP_ID, device_id: deviceId, rand_str: RAND_STR, timestamp, signature };
     const res = await axios.request({
         method: "POST", url: `${API_BASE}${EP_ACCESS}`, data: formEncode(body),
-        headers: buildHeaders(), timeout: 20000, validateStatus: () => true,
+        headers: buildHeaders(), timeout: 20000, maxRedirects: 0, validateStatus: () => true,
     });
     const d = res.data || {};
-    if (Number(d.code) === 1 && d.data && d.data.access_token) {
+    if (res.status === 200 && d.code === 1 && d.data && d.data.access_token) {
         return String(d.data.access_token);
     }
     throw new Error(`获取 access-token 失败: ${d.msg || short(d)}`);
@@ -133,13 +210,15 @@ async function getAccessToken(forceRefresh = false) {
         SHARED_ACCESS = String(acc.token);
         return SHARED_ACCESS;
     }
+    if (READ_ONLY) throw Error("readonly_requires_valid_cached_access_token");
     const token = await fetchAccessToken();
     cache[ACCESS_KEY] = { token, expireTime: Date.now() + ACCESS_TTL_MS };
-    writeCache(cache);
+    if (!READ_ONLY) writeCache(cache);
     SHARED_ACCESS = token;
     return token;
 }
 
+let otherFailures = 0;
 class Task {
     constructor(raw) {
         this.index = $.userIdx++;
@@ -159,9 +238,10 @@ class Task {
     async fetchUserToken(accessToken, code) {
         const res = await axios.request({
             method: "POST", url: `${API_BASE}${EP_UTOKEN}`, data: formEncode({ code }),
-            headers: buildHeaders(accessToken), timeout: 20000, validateStatus: () => true,
+            headers: buildHeaders(accessToken), timeout: 20000, maxRedirects: 0, validateStatus: () => true,
         });
-        return res.data || {};
+        if (res.status !== 200 || !res.data || typeof res.data !== "object") throw Error(`login_http_${res.status}`);
+        return res.data;
     }
     async login() {
         let accessToken = await getAccessToken();
@@ -177,25 +257,25 @@ class Task {
                 res = await this.fetchUserToken(accessToken, code2);
             }
         }
-        if (Number(res.code) === 1 && res.data && res.data.utoken) {
+        if (res.code === 1 && res.data && res.data.utoken) {
             this.token = String(res.data.utoken);
             const cache = readCache();
             cache[this.account.openid] = { token: this.token, updatedAt: new Date().toISOString() };
-            writeCache(cache);
+            if (!READ_ONLY) writeCache(cache);
             this.log("登录成功");
             return;
         }
-        // code!=1 且无 utoken：多为该微信号未注册绿蜜蜂
-        throw new Error(`NO_ACCOUNT:登录未返回 utoken（可能未注册）: ${res.msg || res.message || short(res)}`);
+        // 登录未成功不等于未注册；保留具体业务失败，不伪报账号状态
+        throw new Error(`登录失败: 未返回有效 utoken，业务码=${res.code}`);
     }
     async validateUserToken() {
         try {
             const accessToken = await getAccessToken();
             const res = await axios.request({
                 method: "GET", url: `${API_BASE}${EP_USERINFO}`,
-                headers: buildHeaders(accessToken, this.token), timeout: 20000, validateStatus: () => true,
+                headers: buildHeaders(accessToken, this.token), timeout: 20000, maxRedirects: 0, validateStatus: () => true,
             });
-            return Number((res.data || {}).code) === 1;
+            return res.status === 200 && res.data?.code === 1 && !!res.data.data && typeof res.data.data === "object";
         } catch (e) { return false; }
     }
     async ensureLogin() {
@@ -206,41 +286,32 @@ class Task {
             this.log("缓存token失效，重新登录");
             this.token = "";
         }
-        if (!this.token) await this.login();
+        if (!this.token) { if (READ_ONLY) throw Error("readonly_requires_valid_cached_login"); await this.login(); }
     }
-    async doSign(accessToken) {
-        const res = await axios.request({
-            method: "GET", url: `${API_BASE}${EP_SIGN}`,
-            headers: buildHeaders(accessToken, this.token), timeout: 20000, validateStatus: () => true,
-        });
-        return res.data || {};
-    }
-    async sign(retry = true) {
+    async authority(allowRefresh = false) {
         const accessToken = await getAccessToken();
-        const res = await this.doSign(accessToken);
-        if (Number(res.code) === 1) {
-            const d = res.data || {};
-            const parts = [];
-            if (d.get_integral !== undefined) parts.push(`积分+${d.get_integral}`);
-            if (d.get_red_packet !== undefined) parts.push(`余额+${d.get_red_packet}`);
-            return this.log(`✅ 签到成功${parts.length ? "，" + parts.join("，") : ""}`);
+        const r = await axios.request({ method: 'GET', url: `${API_BASE}/5dca57afa379e?m=getSignInEveryDayInfo`,
+            headers: buildHeaders(accessToken, this.token), timeout: 20000, maxRedirects: 0, validateStatus: () => true });
+        if (allowRefresh && !READ_ONLY && r.status === 200 && r.data?.code === -14) {
+            this.token = ''; await this.login(); return this.authority(false);
         }
-        const msg = res.msg || res.message || short(res);
-        if (/已签|签到过|重复|已完成|今日/.test(String(msg))) return this.log(`✅ 今日已签到（${msg}）`);
-        if (retry && /token|登录|未授权|失效|过期|未登录|鉴权|重新/i.test(String(msg))) {
-            this.log("会话失效，重新登录后重试");
-            this.token = "";
-            await this.login();
-            return this.sign(false);
-        }
-        this.log(`❌ 签到失败: ${msg}`);
+        const d = r.data?.data;
+        if (r.status !== 200 || r.data?.code !== 1 || !d || !['yes','no'].includes(d.is_sign) || !Number.isInteger(d.sign_in_day) || !Array.isArray(d.sign_data) || d.sign_data.length===0) throw Error('sign_authority_invalid');
+        return { signed: d.is_sign==='yes', count: d.sign_in_day };
     }
+    async sendSignOnce() {
+        const accessToken = await getAccessToken();
+        return axios.request({ method: 'GET', url: `${API_BASE}${EP_SIGN}`,
+            headers: buildHeaders(accessToken, this.token), timeout: 20000, maxRedirects: 0, validateStatus: () => true });
+    }
+    async sign() { return confirmedSign(this); }
     async run() {
-        if (!this.account.openid) { this.log("跳过：变量值里没有 openid"); return; }
+        if (!this.account.openid) { otherFailures++; this.log("执行失败：变量值里没有账号标识"); return; }
         try {
             await this.ensureLogin();
             await this.sign();
         } catch (e) {
+            otherFailures++;
             if (String(e.message).startsWith("NO_ACCOUNT")) {
                 this.log("⚠️ 该微信号还没在绿蜜蜂注册/登录，先在小程序里登录一次再跑");
                 return;
@@ -252,9 +323,13 @@ class Task {
 
 !(async () => {
     $.checkEnv(ckName);
-    if (!$.userCount) { $.log(`未找到变量 ${ckName}`); return; }
+    if (!$.userCount) { otherFailures++; $.log(`未找到变量 ${ckName}`); return; }
     for (let i = 0; i < $.userList.length; i++) {
         await new Task($.userList[i]).run();
         if (i < $.userList.length - 1) await $.wait(1500, 3000);
     }
-})().catch((e) => $.log(e.message || e)).finally(() => $.done());
+})().catch((e) => { otherFailures++; $.log(e.message || e); }).finally(async () => {
+    $.log(`[QLRUN_RESULT] ${otherFailures ? 'FAILURE retryable=0' : 'SUCCESS'} reason=official_sign_authority failed=${otherFailures}`);
+    if (!otherFailures) return $.done();
+    process.exitCode=1; await $.sendMsg();
+});

@@ -605,9 +605,6 @@ class OppoTask {
         ) {
             throw new Error("state attempts 字段不可信（非整数/非有限/负数），fail-closed");
         }
-        if (!(()=>{try{const p=JSON.parse(require("fs").readFileSync("/ql/data/repair-runtime/repair-write-policy.json","utf8"));return !!p&&p.schema==="repair_write_policy_v1"&&p.attempts_cap_enabled===false&&p.allow_write_when_already_signed===true&&Number(p.enabled_until||0)>Date.now()/1000}catch(e){return false}})() && parsed.attempts > 2) {
-            throw new Error("state attempts 超出当周期上限，fail-closed");
-        }
         let attempting = parsed.attempting === undefined ? null : parsed.attempting;
         if (attempting !== null && (typeof attempting !== "object" || Array.isArray(attempting))) {
             throw new Error("state attempting 结构不可信，fail-closed");
@@ -639,16 +636,13 @@ class OppoTask {
             throw new Error("state attempts 非整数，fail-closed");
         }
         const attempts = this.state.attempts;
-        if (!(()=>{try{const p=JSON.parse(require("fs").readFileSync("/ql/data/repair-runtime/repair-write-policy.json","utf8"));return !!p&&p.schema==="repair_write_policy_v1"&&p.attempts_cap_enabled===false&&p.allow_write_when_already_signed===true&&Number(p.enabled_until||0)>Date.now()/1000}catch(e){return false}})() && attempts >= 2) {
-            throw new Error(`attempts=${attempts} 已达当周期上限，禁止第三写`);
-        }
         const last = this.state.lastResult === undefined ? null : this.state.lastResult;
-        if (!(()=>{try{const p=JSON.parse(require("fs").readFileSync("/ql/data/repair-runtime/repair-write-policy.json","utf8"));return !!p&&p.schema==="repair_write_policy_v1"&&p.attempts_cap_enabled===false&&p.allow_write_when_already_signed===true&&Number(p.enabled_until||0)>Date.now()/1000}catch(e){return false}})() && typeof last === "string" && last.indexOf("success") === 0) {
+        if (typeof last === "string" && last.indexOf("success") === 0) {
             throw new AuthorityUnknownError(
                 "同账号同活动同周期已有成功历史但当前权威未签（authority_conflict/unknown），禁止写，不改写旧state"
             );
         }
-        if (attempts === 1) {
+        if (attempts > 0) {
             if (typeof last === "string" && last.indexOf("rejected:") === 0) {
                 throw new Error("上轮为明确业务拒绝，无隐式恢复资格，禁止写");
             }
@@ -658,7 +652,7 @@ class OppoTask {
                 if (attemptingSince) since = attemptingSince;
             }
             if (!since || Date.now() - since < constant.RECOVERY_COOLDOWN_SEC * 1000) {
-                throw new Error("最后恢复冷却未满，禁止写");
+                throw new Error("上次尝试后冷却未满，禁止写");
             }
         }
     }
@@ -666,7 +660,6 @@ class OppoTask {
     prepareWrite() {
         this.guardWriteEligibility();
         const attempts = this.state.attempts;
-        if (!(()=>{try{const p=JSON.parse(require("fs").readFileSync("/ql/data/repair-runtime/repair-write-policy.json","utf8"));return !!p&&p.schema==="repair_write_policy_v1"&&p.attempts_cap_enabled===false&&p.allow_write_when_already_signed===true&&Number(p.enabled_until||0)>Date.now()/1000}catch(e){return false}})() && attempts >= 2) throw new Error(`attempts=${attempts} 已达当周期上限，禁止第三写`);
         const now = Date.now();
         this.atomicWriteState({
             periodKey: this.periodKey,
@@ -1367,20 +1360,19 @@ class OppoTask {
             this.log("签到结果: READ_ONLY 未签，跳过业务写");
             return { outcome: "readonly_unsigned" };
         }
-        if (first.signed && !(()=>{try{const p=JSON.parse(require("fs").readFileSync("/ql/data/repair-runtime/repair-write-policy.json","utf8"));return !!p&&p.schema==="repair_write_policy_v1"&&p.attempts_cap_enabled===false&&p.allow_write_when_already_signed===true&&Number(p.enabled_until||0)>Date.now()/1000}catch(e){return false}})()) {
+        if (first.signed) {
             this.log("签到结果: 今日已签到，跳过");
             return closeSignedRecovery();
         }
-        if (first.signed) this.log("签到结果: 今日已签，修复窗口内继续一次签到用于修复/测试");
         this.guardWriteEligibility();
-        if (this.state.attempts === 1) {
+        if (this.state.attempts > 0) {
             let since = Number(this.state.lastAttemptStartedAt || 0);
             if (!since && this.state.attempting && typeof this.state.attempting === "object") {
                 const attemptingSince = Number(this.state.attempting.startedAt || 0);
                 if (attemptingSince) since = attemptingSince;
             }
             if (!since || Date.now() - since < constant.RECOVERY_COOLDOWN_SEC * 1000) {
-                throw new Error("最后恢复冷却未满，禁止写");
+                throw new Error("上次尝试后冷却未满，禁止写");
             }
             await new Promise((r) => setTimeout(r, 1200));
             let dual = null;
@@ -1395,7 +1387,7 @@ class OppoTask {
                 this.log("签到结果: 恢复前双读已签，取消本次写");
                 return closeSignedRecovery();
             }
-            // 最后恢复的最后一次签到POST之前，最后两次权威读（dual与third）之间必须至少间隔1秒；
+            // 任意恢复尝试的唯一签到POST之前，最后两次权威读（dual与third）之间必须至少间隔1秒；
             // dual前的等待不能代替dual与third之间的独立间隔。
             await new Promise((r) => setTimeout(r, 1000));
             let third = null;

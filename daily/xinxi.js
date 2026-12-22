@@ -20,7 +20,7 @@ schedule: 由 qlall 统一执行；qlrun 条目仅供手工运行，不设独立
   XINXI_BROWSE_GOODS_ID=22    浏览商品任务参数（保持旧脚本默认值）
 */
 
-const axios = require('axios');
+const axios = require('axios').create({family:4, maxRedirects:0});
 const crypto = require('crypto');
 const { Env } = require('../tools/env');
 

@@ -24,6 +24,14 @@ from typing import Callable, List, Optional, Tuple
 
 import requests
 
+# D3专用代理当前仅验证IPv4；双栈查询的AAAA失败会让A答案也被丢弃。
+# 只影响本脚本进程的urllib3连接选择，不改系统DNS、域名或其他脚本。
+import socket
+from urllib3.util import connection as _chml_connection
+if os.getgid() == 39091:
+    _chml_connection.allowed_gai_family = lambda: socket.AF_INET
+
+
 try:
     from notify import send
 except Exception:

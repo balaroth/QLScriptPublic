@@ -26,6 +26,12 @@ const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
 const WeChatServer = require("./wcs.js");
+const crypto = require("crypto");
+const properLock = require("proper-lockfile");
+const READ_ONLY = process.env.NIUYOUGU_READ_ONLY === "1";
+const WRITE_STATE_FILE = process.env.NIUYOUGU_WRITE_STATE_FILE || path.join(__dirname,"niuyougu_write_state.json");
+const official = axios.create({adapter:"fetch",maxRedirects:0,fetchOptions:{redirect:"error"}});
+let failures = 0;
 
 const ckName = "niuyougu";
 const MINI_APP_ID = "wxfa2a1ee65e3c9122";
@@ -46,6 +52,79 @@ const wechat = new WeChatServer({
     auth: process.env.wx_auth || "",
 });
 
+function today() { return new Date(Date.now() + 28800000).toISOString().slice(0, 10); }
+function stateRead() {
+    if (!fs.existsSync(WRITE_STATE_FILE)) return {};
+    const s = JSON.parse(fs.readFileSync(WRITE_STATE_FILE, 'utf8'));
+    if (!s || typeof s !== 'object' || Array.isArray(s)) throw Error('write_state_schema');
+    return s;
+}
+function durableState(s) {
+    const bytes = Buffer.from(JSON.stringify(s, null, 2));
+    const tmp = `${WRITE_STATE_FILE}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+    let fd = null, dir = null;
+    try {
+        fd = fs.openSync(tmp, 'wx', 0o600);
+        let offset = 0;
+        while (offset < bytes.length) {
+            const count = fs.writeSync(fd, bytes, offset, bytes.length-offset);
+            if (!Number.isInteger(count) || count <= 0) throw Error('write_state_short_write');
+            offset += count;
+        }
+        fs.fsyncSync(fd); fs.closeSync(fd); fd = null;
+        fs.renameSync(tmp, WRITE_STATE_FILE);
+        dir = fs.openSync(path.dirname(WRITE_STATE_FILE), 'r');
+        fs.fsyncSync(dir); fs.closeSync(dir); dir = null;
+        if (!fs.readFileSync(WRITE_STATE_FILE).equals(bytes)) throw Error('write_state_readback');
+    } finally {
+        if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
+        if (dir !== null) { try { fs.closeSync(dir); } catch (_) {} }
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    }
+}
+async function confirmedSign(task) {
+    if (READ_ONLY) {
+        const before = await task.authority();
+        task.log(before.signed ? '今日已签到（官方状态确认，零写）' : '官方状态未签 [READ_ONLY]，零写');
+        return;
+    }
+    let compromised = null;
+    const release = await properLock.lock(WRITE_STATE_FILE, { realpath: false, retries: 0, stale: 120000, update: 2000,
+        onCompromised: e => { compromised = e; } });
+    try {
+        const key = crypto.createHash('sha256').update(`${task.account.openid}::daily-sign`).digest('hex');
+        const states = stateRead(), entry = states[key];
+        let st = entry && entry.date === today() ? entry : null;
+        if (st && (!['attempting','unknown','failed','success'].includes(st.status) || !Number.isInteger(st.attempts) || st.attempts < 0 || st.attempts > 2)) throw Error('write_state_entry_schema');
+        let before = await task.authority(true);
+        if (before.signed) { task.log('今日已签到（官方状态确认，零写）'); return; }
+        if (st && st.status === 'success') throw Error('authority_conflicts_with_saved_success');
+        if (st && st.attempts >= 2) throw Error('write_result_unknown_two_attempts_authority_unsigned');
+        if (st && st.attempts === 1) {
+            if (!['attempting','unknown'].includes(st.status) && !(st.status==='failed' && st.recoverable===true)) throw Error('previous_write_rejected_authority_unsigned');
+            const last = Date.parse(st.startedAt);
+            if (!Number.isFinite(last) || Date.now()-last < 1800000) throw Error('write_result_unknown_cooling');
+            await new Promise(r=>setTimeout(r, 1000));
+            before = await task.authority();
+            if (before.signed) { task.log('今日已签到（双读官方确认，零写）'); return; }
+        }
+        if (compromised) throw compromised;
+        const startedAt = new Date().toISOString();
+        st = { date: today(), attempts: (st?.attempts || 0)+1, status: 'attempting', startedAt };
+        states[key] = st; durableState(states);
+        if (compromised) throw compromised;
+        let writeResponse, writeError;
+        try { writeResponse = await task.sendSignOnce(); } catch (e) { writeError = e; }
+        let after;
+        try { after = await task.authority(); } catch (_) {}
+        st.status = after?.signed === true ? 'success' : 'unknown';
+        st.confirmedAt = after?.signed === true ? new Date().toISOString() : null;
+        durableState(states);
+        if (st.status !== 'success') throw Error(`sign_receipt_unknown_authority_not_signed${writeError ? '_transport' : ''}`);
+        task.log('签到成功，官方isSign后验确认');
+    } finally { await release(); }
+}
+
 function readCache() {
     try {
         if (!fs.existsSync(TOKEN_CACHE_FILE)) return {};
@@ -56,6 +135,7 @@ function readCache() {
 }
 
 function writeCache(cache) {
+    if (READ_ONLY) return;
     try {
         fs.writeFileSync(TOKEN_CACHE_FILE, JSON.stringify(cache, null, 2), "utf8");
     } catch (e) {
@@ -79,7 +159,7 @@ function form(obj) {
         .join("&");
 }
 
-const isOk = (res) => Number(res?.code) === 0;
+const isOk = (res) => res?.code === 0;
 const msgOf = (res) => res?.msg || res?.message || short(res);
 const isAlreadyDone = (t) => /已签|已经签|签到过|重复|already/i.test(String(t || ""));
 const isAuthError = (t) => /登录|token|未授权|失效|过期|重新/i.test(String(t || ""));
@@ -97,19 +177,20 @@ class Task {
     }
 
     async request(apiPath, body = {}) {
-        const res = await axios.request({
+        const res = await official.request({
             method: "POST",
             url: `${BASE}${apiPath}`,
-            data: form(body),
+            data: form(apiPath === EP_LOGIN ? body : {eid:1,_t:Date.now(),...body}),
             headers: {
                 "Content-Type": "application/x-www-form-urlencoded",
                 "User-Agent": USER_AGENT,
-                Referer: `https://servicewechat.com/${MINI_APP_ID}/0/page-frame.html`,
+                Referer: `https://servicewechat.com/${MINI_APP_ID}/13/page-frame.html`,
             },
             timeout: 20000,
             validateStatus: () => true,
         });
         if (res.status !== 200) throw new Error(`${apiPath} HTTP ${res.status}: ${short(res.data)}`);
+        if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) throw new Error(`${apiPath} invalid_json_response`);
         return res.data;
     }
 
@@ -127,11 +208,11 @@ class Task {
     async login() {
         const code = await this.getCode();
         const res = await this.request(EP_LOGIN, { token: "", code, channelId: 0 });
-        if (!isOk(res)) throw new Error(`登录失败: ${msgOf(res)}`);
+        if (!isOk(res)) throw new Error(`登录失败 code=${res?.code}: ${msgOf(res)}`);
         const d = res.data || {};
         this.token = d.token || "";
         this.nickname = d.nickname || "";
-        if (!this.token) throw new Error(`登录未返回 token: ${short(res)}`);
+        if (typeof this.token !== "string" || !this.token) throw new Error("登录缺少有效token");
         const cache = readCache();
         cache[this.account.openid] = { token: this.token, nickname: this.nickname, updatedAt: new Date().toISOString() };
         writeCache(cache);
@@ -150,7 +231,7 @@ class Task {
             this.log("缓存token失效，重新登录");
             this.token = "";
         }
-        if (!this.token) await this.login();
+        if (!this.token) { if (READ_ONLY) throw Error("readonly_requires_valid_login"); await this.login(); }
     }
 
     async queryUser(needLog = true) {
@@ -159,7 +240,8 @@ class Task {
             if (needLog) this.log(`读取资料失败: ${msgOf(res)}`);
             return false;
         }
-        const d = res.data || {};
+        const d = res.data;
+        if (!d || typeof d !== "object" || Array.isArray(d) || !d.id || Number(d.eid) !== 1) return false;
         this.nickname = d.nickname || this.nickname;
         if (needLog) {
             const bits = [];
@@ -172,32 +254,26 @@ class Task {
         return true;
     }
 
-    async sign(retry = true) {
-        const res = await this.request(EP_SIGN, { token: this.token, eid: 1, _t: Date.now() });
-        if (isOk(res)) return this.log("✅ 签到成功");
-        if (Number(res?.code) === CODE_ALREADY_SIGNED || isAlreadyDone(msgOf(res))) {
-            return this.log(`✅ 今日已签到（${msgOf(res)}）`);
-        }
-        if (retry && isAuthError(msgOf(res))) {
-            this.log("会话失效，重新登录后重试");
-            this.token = "";
-            await this.login();
-            return this.sign(false);
-        }
-        this.log(`❌ 签到失败: ${msgOf(res)}`);
+    async authority() {
+        const res=await this.request("/api/user/isSign",{token:this.token});
+        const d=res.data;
+        if(res.code!==0||!d||![0,1].includes(d.isSign))throw Error("sign_authority_invalid");
+        return {signed:d.isSign===1};
     }
+    async sendSignOnce() { return this.request(EP_SIGN,{token:this.token}); }
+    async sign() { return confirmedSign(this); }
 
     async run() {
         if (!this.account.openid) {
-            this.log("跳过：变量值里没有 openid");
+            failures++; this.log("失败：变量值里没有账号标识");
             return;
         }
         try {
             await this.ensureLogin();
-            await this.queryUser();
+            if (!(await this.queryUser())) throw Error("会员资料未确认");
             await this.sign();
         } catch (e) {
-            this.log(`执行失败: ${e.message || e}`);
+            failures++; this.log(`执行失败: ${e.message || e}`);
         }
     }
 }
@@ -205,7 +281,7 @@ class Task {
 !(async () => {
     $.checkEnv(ckName);
     if (!$.userCount) {
-        $.log(`未找到变量 ${ckName}`);
+        failures++; $.log(`未找到变量 ${ckName}`);
         return;
     }
     for (let i = 0; i < $.userList.length; i++) {
@@ -213,5 +289,8 @@ class Task {
         if (i < $.userList.length - 1) await $.wait(1500, 3000);
     }
 })()
-    .catch((e) => $.log(e.message || e))
-    .finally(() => $.done());
+    .catch((e) => { failures++; $.log(e.message || e); })
+    .finally(async () => {
+        $.log(`[QLRUN_RESULT] ${failures ? "FAILURE retryable=0" : "SUCCESS"} reason=official_sign_authority failed=${failures}`);
+        await $.sendMsg(); process.exitCode=failures?1:0;
+    });

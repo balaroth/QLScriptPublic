@@ -16,8 +16,8 @@ wx_auth        必填，wx_server 鉴权值
 登录  POST /fe/mapi/user/loginX  JSON {appid, code, basicInfo:{bosId,cid,tcode:"weimob",vid}, env:"production",
         extendInfo:{source:1}, is_pre_fetch_open:true, parentVid:0, pid:"", storeId:"", queryAuthConfig:true}
         -> errcode==0，token 取 token/accessToken/access_token/jwt（或 data.*）；token 放头 X-WX-Token
-签状态 POST /api3/onecrm/mactivity/sign/misc/sign/activity/c/signMainInfo  -> data.isSign（true=今日已签）
-签到  POST /api3/onecrm/mactivity/sign/misc/sign/activity/core/c/sign  -> errcode==0 && data.isSign 成功
+签状态 POST /api3/onecrm/mactivity/sign/misc/sign/activity/c/signMainInfo  -> data.hasSign 与当日日历一致
+签到  POST /api3/onecrm/mactivity/sign/misc/sign/activity/core/c/sign  -> 写后回查 hasSign 与当日日历
         （两请求都带一组 weimob 商户头：x-wmsdk-vid / cloud-project-name:fansquan / x-component-is:onecrm/signgift / cloud-bosid 等）
 
 vid/bosId/merchantId/productInstanceId/wid 等是这家小程序绑定的固定商户配置（原脚本硬编码，非个人凭证）。
@@ -27,6 +27,10 @@ vid/bosId/merchantId/productInstanceId/wid 等是这家小程序绑定的固定�
 
 const { Env } = require("../tools/env.js");
 const $ = new Env("微盟会员签到");
+$.done = async function () {
+    await this.sendMsg();
+    this.log(`微盟会员签到,结束! ${(Date.now() - this.startTime) / 1000} 秒`);
+};
 const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
@@ -105,7 +109,7 @@ function extractToken(data) {
     return "";
 }
 
-const isOk = (res) => Number(res?.errcode) === 0;
+const isOk = (res) => res?.errcode === 0 || res?.errcode === "0";
 const msgOf = (res) => res?.errmsg || res?.msg || short(res);
 const isAlreadyDone = (t) => /已签|已经签|签到过|重复|已完成|already/i.test(String(t || ""));
 const isAuthError = (res) => /登录|token|未授权|失效|过期|未登录/i.test(msgOf(res));
@@ -133,15 +137,24 @@ class Task {
         return h;
     }
     async request(apiPath, body, extra = {}) {
-        const res = await axios.request({
-            method: "POST", url: `${BASE}${apiPath}`, data: body || {},
-            headers: this.headers(extra), timeout: 20000, validateStatus: () => true,
-        });
-        if (res.status !== 200) {
-            if (res.data && typeof res.data === "object") return res.data;
-            throw new Error(`${apiPath} HTTP ${res.status}: ${short(res.data)}`);
+        // Only this authoritative read may retry transport timeouts. Sign writes
+        // and login codes remain single-use; business rejection is never retried.
+        const read = apiPath === EP_SIGN_STATUS;
+        for (let attempt = 0; ; attempt++) {
+            let res;
+            try {
+                res = await axios.request({
+                    method: "POST", url: `${BASE}${apiPath}`, data: body || {},
+                    headers: this.headers(extra), timeout: 20000, validateStatus: () => true,
+                });
+            } catch (e) {
+                if (!read || attempt >= 2 || !/^(ECONNABORTED|ETIMEDOUT|ECONNRESET|EAI_AGAIN)$/.test(e.code || "")) throw e;
+                await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+                continue;
+            }
+            if (res.status !== 200) throw new Error(`${apiPath} HTTP ${res.status}`);
+            return res.data;
         }
-        return res.data;
     }
     async getCode() {
         const { data } = await wechat.getCode(this.account.openid);
@@ -171,13 +184,29 @@ class Task {
         this.log("登录成功");
     }
     async checkSigned() {
-        const body = { appid: MINI_APP_ID, basicInfo: SIGN_BASIC_INFO, extendInfo: { wxTemplateId: 7930 } };
-        const res = await this.request(EP_SIGN_STATUS, body, MERCHANT_HEADERS);
-        if (isOk(res)) return !!(res.data || {}).isSign;
-        return false;
+        // Status and sign use the same merchant/template request context.
+        // The abbreviated legacy body returned errcode=999999/data=null.
+        const res = await this.request(EP_SIGN_STATUS, this.signBody(), MERCHANT_HEADERS);
+        if (!isOk(res)) throw new Error(`签到状态查询失败: ${msgOf(res)}`);
+        const d = res.data;
+        const parts = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+        }).formatToParts(new Date());
+        const today = Object.fromEntries(parts.map(p => [p.type, p.value]));
+        if (!d || typeof d.hasSign !== "boolean" ||
+            d.year !== Number(today.year) || d.month !== Number(today.month) || d.date !== Number(today.day)) {
+            throw new Error("签到权威状态缺失或不属于今日");
+        }
+        const days = Array.isArray(d.dayList) ? d.dayList.flat().filter(x =>
+            x && x.currentMonth === true && x.date === d.date) : [];
+        if (days.length !== 1 || typeof days[0].isSigned !== "boolean" || days[0].isSigned !== d.hasSign) {
+            throw new Error("签到日历状态不唯一或与今日状态冲突");
+        }
+        this.authoritySigned = d.hasSign;
+        return d.hasSign;
     }
-    async doSign() {
-        const body = {
+    signBody() {
+        return {
             appid: MINI_APP_ID,
             basicInfo: SIGN_BASIC_INFO,
             extendInfo: {
@@ -197,28 +226,29 @@ class Task {
             pid: "", storeId: "",
             customInfo: { source: 0, wid: WID },
         };
-        return this.request(EP_SIGN, body, MERCHANT_HEADERS);
+    }
+    async doSign() {
+        return this.request(EP_SIGN, this.signBody(), MERCHANT_HEADERS);
     }
     async sign(retry = true) {
-        if (await this.checkSigned()) return this.log("✅ 今日已签到");
-        const res = await this.doSign();
-        if (isOk(res)) {
-            const d = res.data || {};
-            const r = d.rewardInfo || {};
-            if (d.isSign) {
-                const pts = r.integral || r.score || 0;
-                return this.log(`✅ 签到成功：${r.rewardName || "签到奖励"}${pts ? ` +${pts}积分` : ""}`);
+        let signed;
+        try { signed = await this.checkSigned(); }
+        catch (e) {
+            if (retry && isAuthError({ errmsg: e.message })) {
+                this.log("状态查询要求刷新登录，使用全新 code 恢复");
+                this.token = "";
+                await this.login();
+                return this.sign(false);
             }
-            return this.log(`✅ 已签到（${short(d)}）`);
+            throw e;
         }
-        if (isAlreadyDone(msgOf(res))) return this.log(`✅ 今日已签到（${msgOf(res)}）`);
-        if (retry && isAuthError(res)) {
-            this.log("会话失效，重新登录后重试");
-            this.token = "";
-            try { await this.login(); } catch (e) { if (String(e.message).startsWith("NO_TOKEN")) { this.log(`⚠️ 未注册: ${e.message.slice(9)}`); return; } throw e; }
-            return this.sign(false);
-        }
-        this.log(`❌ 签到失败: ${msgOf(res)}`);
+        if (signed) return this.log("✅ 今日已签到（权威状态及当日日历一致）");
+        if (process.env.YZYJ_READ_ONLY === "1") return this.log("只读核查：今日未签，未发签到请求");
+        let responseError;
+        try { await this.doSign(); } catch (e) { responseError = e; }
+        // A consumed sign request is never retried on an ambiguous response.
+        if (await this.checkSigned()) return this.log("✅ 签到成功（权威状态及当日日历一致）");
+        throw new Error(responseError ? `签到响应异常且今日未签: ${responseError.message}` : "签到请求后权威状态仍未签");
     }
     async ensureLogin() {
         const cached = readCache()[this.account.openid] || {};
@@ -226,25 +256,29 @@ class Task {
         if (!this.token) await this.login();
     }
     async run() {
-        if (!this.account.openid) { this.log("跳过：变量值里没有 openid"); return; }
-        try {
-            await this.ensureLogin();
-            await this.sign();
-        } catch (e) {
-            if (String(e.message).startsWith("NO_TOKEN")) {
-                this.log(`⚠️ 该微信号还没在此微盟商户注册会员（登录 ${e.message.slice(9)}），先在小程序里注册一次再跑`);
-                return;
-            }
-            this.log(`执行失败: ${e.message || e}`);
-        }
+        if (!this.account.openid) throw new Error("变量值里没有账号标识");
+        await this.ensureLogin();
+        await this.sign();
     }
 }
 
 !(async () => {
     $.checkEnv(ckName);
-    if (!$.userCount) { $.log(`未找到变量 ${ckName}`); return; }
+    if (!$.userCount) throw new Error(`未找到变量 ${ckName}`);
+    let success = 0, failed = 0;
     for (let i = 0; i < $.userList.length; i++) {
-        await new Task($.userList[i]).run();
+        const task = new Task($.userList[i]);
+        try { await task.run(); success++; }
+        catch (e) { failed++; task.log(`执行失败: ${e.message || e}`); }
         if (i < $.userList.length - 1) await $.wait(1500, 3000);
     }
-})().catch((e) => $.log(e.message || e)).finally(() => $.done());
+    if (failed) {
+        $.log(`[QLRUN_RESULT] FAILURE retryable=0 core=${success}/${$.userCount} failed=${failed}`);
+        process.exitCode = 1;
+    } else {
+        $.log(`[QLRUN_RESULT] SUCCESS core=${success}/${$.userCount} reason=yzyj_authority_verified mode=${process.env.YZYJ_READ_ONLY === "1" ? "readonly" : "normal"}`);
+    }
+})().catch(e => {
+    $.log(`[QLRUN_RESULT] FAILURE retryable=0 reason=script-exception detail=${e.message || e}`);
+    process.exitCode = 1;
+}).finally(() => $.done());

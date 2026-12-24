@@ -118,7 +118,19 @@ async function apiRequest(method, endpoint, token, params = {}) {
     if (upper === "GET") request.params = payload;
     else request.data = new URLSearchParams(payload).toString();
 
-    const response = await axios.request(request);
+    // The task/ledger reads can intermittently exceed the original 20s budget.
+    // Only explicitly read-only endpoints retry transport errors; GET /sign is
+    // a write and never enters this retry path.
+    const read = [EP.userInfo, EP.taskList, EP.pointList].includes(endpoint);
+    if (read) request.timeout = 40000;
+    let response;
+    for (let attempt = 0; ; attempt++) {
+        try { response = await axios.request(request); break; }
+        catch (error) {
+            if (!read || attempt >= 2 || !/^(ECONNABORTED|ETIMEDOUT|ECONNRESET|EAI_AGAIN)$/.test(error.code || "")) throw error;
+            await sleep(1000 * (attempt + 1));
+        }
+    }
     const body = response.data && typeof response.data === "object" ? response.data : {};
     if (response.status < 200 || response.status >= 300) {
         const error = new Error(`HTTP ${response.status}: ${short(response.data)}`);

@@ -6,6 +6,7 @@
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
+const resultContract = require("./ql-result.js");
 
 const DATA = process.env.QL_DATA_DIR || "/data/adb/qinglong-data";
 const REPO = path.join(DATA, "scripts", "smallfawn_QLScriptPublic");
@@ -62,6 +63,8 @@ function discover() {
 }
 
 function judge(text, exitCode = 0) {
+    const contract = resultContract.decision(text, exitCode);
+    if (contract.versioned) return contract.verdict;
     const clean = text.split("\n").filter((l) => !NOISE.test(l)).join("\n");
     // —— 优先级（高→低）——
     // 1) 结构化失败契约：脚本自报 FAILURE，任何成功词都不能覆盖
@@ -90,6 +93,11 @@ function judge(text, exitCode = 0) {
     if (FAIL.test(clean)) return "fail";
     if (SUCC.test(clean)) return "ok";
     return "fail";
+}
+
+function shouldRetry(text, exitCode = 0) {
+    const contract = resultContract.decision(text, exitCode);
+    return contract.versioned ? contract.retry : !NO_RETRY_FAILURE.test(text);
 }
 
 function runOnce(rel, taskId) {
@@ -319,7 +327,9 @@ async function sendSummary(report, totalMs) {
             desp += `<table border="1" cellspacing="0" cellpadding="4" style="border-collapse:collapse;font-size:13px">`;
             desp += `<tr><th>脚本</th><th>尝试</th><th>判定</th><th>关键信息</th></tr>`;
             for (const r of failed) {
-                const key = (r.lastText || "").split("\n").map((x) => x.trim()).filter(Boolean)
+                const classification = r.failureContract;
+                const classifiedKey = classification ? `阶段=${classification.stage}｜类型=${classification.error_kind}｜写入=${classification.write_status}｜责任=${classification.retry_owner}｜下一步=${classification.next_action}` : "";
+                const key = classifiedKey || (r.lastText || "").split("\n").map((x) => x.trim()).filter(Boolean)
                     .filter((x) => FAIL.test(x)).slice(-2).join(" / ").slice(0, 200);
                 const tag = r.wasUnknown ? "未判定→失败" : "失败";
                 desp += `<tr><td>${esc(r.name)}</td><td>${r.attempts}</td><td>${tag}</td><td>${esc(key || "(无明确成功/失败结论，见下方完整日志)")}</td></tr>`;
@@ -377,14 +387,15 @@ async function sendSummary(report, totalMs) {
             console.log(`[qlall] (${i + 1}/${rels.length}) 第${a}次 ${name}`);
             result = await runOnce(rel, taskId);
             // 成功立即结束；确定性配置/平台限制失败也无需重复执行。
-            if (result.verdict === "ok" || (result.verdict === "fail" && NO_RETRY_FAILURE.test(result.text || ""))) break;
+            if (result.verdict === "ok" || (result.verdict === "fail" && !shouldRetry(result.text || "", result.code))) break;
             if (a < ATTEMPTS) await sleep(RETRY_GAP_MS);
         }
         // 无明确成功结论（unknown）按失败口径；最终只保留成功/失败两类。
         const wasUnknown = result.verdict === "unknown";
         if (wasUnknown) result.verdict = "fail";
         await markSubState(taskId, "idle");
-        const r = { name, rel, verdict: result.verdict, attempts, lastText: result.text, wasUnknown };
+        const contract = resultContract.parse(result.text || "");
+        const r = { name, rel, verdict: result.verdict, attempts, lastText: result.text, wasUnknown, ...(contract.valid ? { failureContract: contract } : {}) };
         report.push(r);
         console.log(`[qlall] ${name} => ${r.verdict}（尝试 ${attempts} 次）`);
     }

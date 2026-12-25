@@ -126,9 +126,13 @@ while [ $ATT -lt $ATTEMPTS ]; do
 
     FAIL=1
     NO_RETRY=0
-    if grep -aqE '\[QLRUN_RESULT\][[:space:]]+FAILURE.*retryable=0([[:space:]]|$)' "$OUT"; then
-        NO_RETRY=1
-    fi
+    CONTRACT=$(node "$DATA/scripts/smallfawn_QLScriptPublic/tools/ql-result.js" "$OUT" "$RC" 2>/dev/null) || CONTRACT=stop
+    case "$CONTRACT" in
+      retry) NO_RETRY=0 ;;
+      stop) NO_RETRY=1 ;;
+      legacy) if grep -aqE '\[QLRUN_RESULT\][[:space:]]+FAILURE.*retryable=0([[:space:]]|$)' "$OUT"; then NO_RETRY=1; fi ;;
+      *) NO_RETRY=1 ;;
+    esac
     if [ $RC -eq 0 ]; then
         is_business_fail "$OUT"
         VERDICT=$?
@@ -143,7 +147,15 @@ while [ $ATT -lt $ATTEMPTS ]; do
         echo "[$(TS)] [qlrun] 第 ${ATT} 次进程非零退出(rc=$RC)"
     fi
 
+    if [ "$CONTRACT" != legacy ]; then
+        if ! node -e 'const fs=require("fs"),r=require(process.argv[1]);process.exit(r.decision(fs.readFileSync(process.argv[2],"utf8"),Number(process.argv[3])).verdict==="ok"?0:1)' "$DATA/scripts/smallfawn_QLScriptPublic/tools/ql-result.js" "$OUT" "$RC"; then FAIL=1; fi
+    fi
     FINAL_REASON=$(sanitize_reason "$OUT")
+    if [ "$CONTRACT" != legacy ]; then
+        CONTRACT_REASON=$(node -e 'const fs=require("fs"),r=require(process.argv[1]),c=r.parse(fs.readFileSync(process.argv[2],"utf8"));if(c.valid)console.log(["stage","error_kind","write_status","retry_owner","next_action"].map(k=>k+"="+c[k]).join(" "))' "$DATA/scripts/smallfawn_QLScriptPublic/tools/ql-result.js" "$OUT" 2>/dev/null)
+        FINAL_REASON="$CONTRACT_REASON
+$FINAL_REASON"
+    fi
     rm -f "$OUT" "$OUT.clean" 2>/dev/null
 
     if [ $FAIL -eq 0 ]; then

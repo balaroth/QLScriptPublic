@@ -40,6 +40,7 @@ const $ = new Env("colorful七彩虹");
 const READ_ONLY = process.env.COLORFUL_READ_ONLY === '1';
 $.done = async () => { if ($.sendMsg) await $.sendMsg(); };
 const axios = require("axios");
+const resultContract = require("../tools/ql-result.js");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -132,6 +133,7 @@ function reportError(error) {
 class Task {
     constructor(env) {
         this.index = $.userIdx++;
+        this.resultContext = resultContract.createContext();
         this.raw = String(env || "").trim();
         this.user = this.raw.split(strSplitor);
         this.accountId = this.user[0].trim();
@@ -150,7 +152,7 @@ class Task {
     }
 
     async run() {
-        if (!(await this.prepareToken())) throw new Error('colorful authentication not confirmed');
+        if (!(await this.prepareToken())) throw resultContract.classify(this.resultContext,new Error('colorful authentication not confirmed'),this.resultContext.error_kind==='none'?'authentication':this.resultContext.error_kind,'script','refresh_auth');
         await this.getSignInfo();
         if (READ_ONLY) { $.log(`账号[${this.index}] 只读权威状态：${this.signStatus ? '已签' : '未签'}，零签到写`); return; }
         if (this.signStatus === true) $.log(`账号[${this.index}] 今日已签到（权威确认）`);
@@ -253,7 +255,7 @@ class Task {
     }
 
     async request(apiPath, { method = "GET", data, params, auth = true } = {}) {
-        if (params && Object.keys(params).length) throw new Error('unsigned_query_params');
+        if (params && Object.keys(params).length) throw resultContract.classify(this.resultContext,new Error('unsigned_query_params'),'protocol');
         const options = {
             method,
             url: new URL(apiPath, API_BASE).toString(),
@@ -267,11 +269,13 @@ class Task {
         const memberRead = apiPath === EP_USER_INFO && method === 'GET';
         const authorityRead = method === 'GET' && (apiPath === EP_IS_SIGN || apiPath === EP_SIGN_LOG);
         const authorityLabel = apiPath === EP_IS_SIGN ? '签到状态查询' : '签到日历查询';
+        resultContract.beginRequest(this.resultContext, memberRead ? 'member_query' : authorityRead ? 'sign_status' : apiPath === EP_SIGN ? 'sign' : 'login', apiPath === EP_SIGN);
         let response;
         for (let attempt = 0; ; attempt++) {
             // Retry only confirmed read endpoints on transport failures. Every
             // retry has fresh ticks/nonce/sign; never retry a sign/login write.
             if (attempt) options.headers = this.signedHeaders({}, auth, method, options.url, data);
+            this.resultContext.network_attempts = attempt + 1;
             try { response = await axios.request(options); break; }
             catch (error) {
                 if ((memberRead || authorityRead) && attempt < 2 &&
@@ -279,12 +283,14 @@ class Task {
                     await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
                     continue;
                 }
+                resultContract.classify(this.resultContext, error, resultContract.transportKind(error), (memberRead || authorityRead) ? 'request' : 'script', (memberRead || authorityRead) ? 'retry_read' : 'refresh_auth');
                 if (memberRead) throw memberReadError('会员查询传输异常（详细响应已省略）');
                 if (authorityRead) throw new Error(`${authorityLabel}传输异常（详细响应已省略）`);
                 throw error;
             }
         }
         const { data: result, status, headers } = response;
+        if (status !== 200 || !isSuccess(result)) resultContract.classify(this.resultContext, new Error('request rejected'), status === 401 ? 'authentication' : status === 403 ? 'security' : 'business', 'none', 'diagnose');
         const httpLabel = Number.isInteger(status) && status >= 100 && status <= 599 ? `HTTP ${status}` : 'HTTP 状态未知';
         const requestError = (raw, summary) => memberRead ? memberReadError(summary, status) : new Error(raw);
         if (authorityRead && status !== 200) throw new Error(`${httpLabel}: ${authorityLabel}失败（服务端响应已省略）`);
@@ -310,6 +316,7 @@ class Task {
      * 否则 smallcat 的取码限流会被误当成七彩虹登录失败。
      */
     async getServerCode(endpoint = "/wx/code") {
+        resultContract.beginRequest(this.resultContext,'login');
         if (!process.env.wx_auth) throw new Error("缺少 wx_auth，无法从 wx_server 取 code");
         let data;
         if (endpoint === "/wx/code") {
@@ -348,6 +355,7 @@ class Task {
             if (!this.openId && !this.token) throw new Error("OnLogin 未返回 OpenId");
             return true;
         } catch (e) {
+            if (this.resultContext.error_kind === 'none') resultContract.classify(this.resultContext,e,/^(ECONNABORTED|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND)$/.test(e.code||'')?'network':'authentication','script','refresh_auth');
             $.log(`账号[${this.index}] CODE登录失败: ${e.message || e}`);
             return false;
         }
@@ -369,6 +377,7 @@ class Task {
             $.log(`账号[${this.index}] 手机号授权登录成功: ${shortToken(this.token)}`);
             return true;
         } catch (e) {
+            if (this.resultContext.error_kind === 'none') resultContract.classify(this.resultContext,e,'authentication','script','refresh_auth');
             $.log(`账号[${this.index}] 手机号授权登录失败: ${e.message || e}`);
             return false;
         }
@@ -395,9 +404,9 @@ class Task {
             await this.getSignInfo();
             if (this.signStatus === true) return;
             const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {entries:{}};
-            if (!state || typeof state !== 'object' || Array.isArray(state) || !state.entries || typeof state.entries !== 'object') throw new Error('invalid colorful state');
+            if (!state || typeof state !== 'object' || Array.isArray(state) || !state.entries || typeof state.entries !== 'object') throw resultContract.classify(this.resultContext,new Error('invalid colorful state'),'storage');
             const day = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
-            if (state.entries[day]) throw new Error('today sign attempted; authority unconfirmed, no replay');
+            if (state.entries[day]) { this.resultContext.write_status='sent_unknown'; throw resultContract.classify(this.resultContext,new Error('today sign attempted; authority unconfirmed, no replay'),'unknown','script','authority_read'); }
             state.entries[day] = { attempts:1, outcome:'attempting' };
             const save = () => {
                 const bytes = Buffer.from(JSON.stringify(state)), tmp = file + '.tmp.' + process.pid;
@@ -439,6 +448,7 @@ class Task {
         const day = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
         const today = log.Data.DataList.filter(x => x?.DateStr === day);
         if (today.length !== 1 || typeof today[0].Status !== 'boolean' || today[0].Status !== this.signStatus) throw new Error('colorful authority and calendar conflict');
+        if (this.signStatus === true) this.resultContext.write_status = "confirmed";
         return this.signStatus;
     }
 
@@ -459,14 +469,16 @@ class Task {
     $.checkEnv(ckName);
     if (!($.userList || []).length) throw new Error('no configured accounts');
     let failed=0, wrote=false;
+    const contexts=[];
     for (const user of $.userList) {
         const task = new Task(user);
-        try { await task.run(); } catch(e) { failed++; $.log(`账号[${task.index}] 未完成：${reportError(e).replace(/eyJ[\w.-]+/g,'<jwt>').slice(0,160)}`); }
+        try { await task.run(); } catch(e) { resultContract.fail(task.resultContext,e); failed++; $.log(`账号[${task.index}] 未完成：${reportError(e).replace(/eyJ[\w.-]+/g,'<jwt>').slice(0,160)}`); }
+        contexts.push(task.resultContext);
         wrote = wrote || task.writeAttempted;
     }
-    $.log(`[QLRUN_RESULT] ${failed ? 'FAILURE' : 'SUCCESS'} accounts=${$.userList.length} failed=${failed} retryable=0 mode=${READ_ONLY ? 'readonly' : 'normal'}`);
+    $.log(resultContract.format(failed ? 'FAILURE' : 'SUCCESS', contexts, {accounts:$.userList.length, failed, mode:READ_ONLY?'readonly':'normal'}));
     if (failed) process.exitCode=1;
-})().catch(e => { $.log(reportError(e).slice(0,160)); $.log('[QLRUN_RESULT] FAILURE reason=script_error retryable=0'); process.exitCode=1; }).finally(() => $.done());
+})().catch(e => { $.log(reportError(e).slice(0,160)); const ctx=resultContract.createContext(); resultContract.classify(ctx,e,'configuration'); $.log(resultContract.format('FAILURE',[ctx],{reason:'script_error'})); process.exitCode=1; }).finally(() => $.done());
 
 async function getNotice() {
     try {

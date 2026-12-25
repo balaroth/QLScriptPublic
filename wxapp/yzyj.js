@@ -32,6 +32,7 @@ $.done = async function () {
     this.log(`微盟会员签到,结束! ${(Date.now() - this.startTime) / 1000} 秒`);
 };
 const axios = require("axios");
+const resultContract = require("../tools/ql-result.js");
 const fs = require("fs");
 const path = require("path");
 const WeChatServer = require("./wcs.js");
@@ -117,6 +118,7 @@ const isAuthError = (res) => /登录|token|未授权|失效|过期|未登录/i.t
 class Task {
     constructor(raw) {
         this.index = $.userIdx++;
+        this.resultContext = resultContract.createContext();
         this.account = parseAccount(raw);
         this.token = "";
     }
@@ -140,24 +142,32 @@ class Task {
         // Only this authoritative read may retry transport timeouts. Sign writes
         // and login codes remain single-use; business rejection is never retried.
         const read = apiPath === EP_SIGN_STATUS;
+        resultContract.beginRequest(this.resultContext, read ? 'sign_status' : apiPath === EP_SIGN ? 'sign' : 'login', apiPath === EP_SIGN);
         for (let attempt = 0; ; attempt++) {
             let res;
+            this.resultContext.network_attempts = attempt + 1;
             try {
                 res = await axios.request({
                     method: "POST", url: `${BASE}${apiPath}`, data: body || {},
                     headers: this.headers(extra), timeout: 20000, validateStatus: () => true,
                 });
             } catch (e) {
-                if (!read || attempt >= 2 || !/^(ECONNABORTED|ETIMEDOUT|ECONNRESET|EAI_AGAIN)$/.test(e.code || "")) throw e;
+                if (!read || attempt >= 2 || !/^(ECONNABORTED|ETIMEDOUT|ECONNRESET|EAI_AGAIN)$/.test(e.code || "")) {
+                    resultContract.classify(this.resultContext,e,resultContract.transportKind(e),read?'request':'script',read?'retry_read':'refresh_auth'); throw e;
+                }
                 await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
                 continue;
             }
-            if (res.status !== 200) throw new Error(`${apiPath} HTTP ${res.status}`);
+            if (res.status !== 200) throw resultContract.classify(this.resultContext,new Error(`${apiPath} HTTP ${res.status}`),res.status===401?'authentication':res.status===403?'security':'business');
+            if (!isOk(res.data)) resultContract.classify(this.resultContext,new Error('business rejection'),isAuthError(res.data)?'authentication':'business','script',isAuthError(res.data)?'refresh_auth':'diagnose');
             return res.data;
         }
     }
     async getCode() {
-        const { data } = await wechat.getCode(this.account.openid);
+        resultContract.beginRequest(this.resultContext,'login');
+        let data;
+        try { ({ data } = await wechat.getCode(this.account.openid)); }
+        catch (e) { throw resultContract.classify(this.resultContext,e,resultContract.transportKind(e),'script','refresh_auth'); }
         if (data && data.status === false) throw new Error(`wx_server 取code失败: ${data.message || short(data)}`);
         const code = data?.data?.code || data?.code;
         if (!code || typeof code !== "string") throw new Error(`wx_server 未返回 code: ${short(data)}`);
@@ -210,6 +220,7 @@ class Task {
         if (!emptyUnsignedDay && (typeof day.isSigned !== "boolean" || day.isSigned !== d.hasSign)) {
             throw new Error("签到日历状态不唯一或与今日状态冲突");
         }
+        if (d.hasSign === true) this.resultContext.write_status = "confirmed";
         this.authoritySigned = d.hasSign;
         return d.hasSign;
     }
@@ -274,19 +285,21 @@ class Task {
     $.checkEnv(ckName);
     if (!$.userCount) throw new Error(`未找到变量 ${ckName}`);
     let success = 0, failed = 0;
+    const contexts=[];
     for (let i = 0; i < $.userList.length; i++) {
         const task = new Task($.userList[i]);
         try { await task.run(); success++; }
-        catch (e) { failed++; task.log(`执行失败: ${e.message || e}`); }
+        catch (e) { resultContract.fail(task.resultContext,e); failed++; task.log(`执行失败: ${e.message || e}`); }
+        contexts.push(task.resultContext);
         if (i < $.userList.length - 1) await $.wait(1500, 3000);
     }
     if (failed) {
-        $.log(`[QLRUN_RESULT] FAILURE retryable=0 core=${success}/${$.userCount} failed=${failed}`);
+        $.log(resultContract.format('FAILURE',contexts,{core:`${success}/${$.userCount}`,failed}));
         process.exitCode = 1;
     } else {
-        $.log(`[QLRUN_RESULT] SUCCESS core=${success}/${$.userCount} reason=yzyj_authority_verified mode=${process.env.YZYJ_READ_ONLY === "1" ? "readonly" : "normal"}`);
+        $.log(resultContract.format('SUCCESS',contexts,{core:`${success}/${$.userCount}`,reason:'yzyj_authority_verified',mode:process.env.YZYJ_READ_ONLY==='1'?'readonly':'normal'}));
     }
 })().catch(e => {
-    $.log(`[QLRUN_RESULT] FAILURE retryable=0 reason=script-exception detail=${e.message || e}`);
+    const ctx=resultContract.createContext(); resultContract.classify(ctx,e,'configuration'); $.log(resultContract.format('FAILURE',[ctx],{reason:'script-exception'}));
     process.exitCode = 1;
 }).finally(() => $.done());

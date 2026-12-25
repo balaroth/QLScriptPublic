@@ -268,12 +268,21 @@ class Task {
         const authorityRead = method === 'GET' && (apiPath === EP_IS_SIGN || apiPath === EP_SIGN_LOG);
         const authorityLabel = apiPath === EP_IS_SIGN ? '签到状态查询' : '签到日历查询';
         let response;
-        try {
-            response = await axios.request(options);
-        } catch (error) {
-            if (memberRead) throw memberReadError('会员查询传输异常（详细响应已省略）');
-            if (authorityRead) throw new Error(`${authorityLabel}传输异常（详细响应已省略）`);
-            throw error;
+        for (let attempt = 0; ; attempt++) {
+            // Retry only confirmed read endpoints on transport failures. Every
+            // retry has fresh ticks/nonce/sign; never retry a sign/login write.
+            if (attempt) options.headers = this.signedHeaders({}, auth, method, options.url, data);
+            try { response = await axios.request(options); break; }
+            catch (error) {
+                if ((memberRead || authorityRead) && attempt < 2 &&
+                    /^(ECONNABORTED|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND)$/.test(error.code || "")) {
+                    await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+                    continue;
+                }
+                if (memberRead) throw memberReadError('会员查询传输异常（详细响应已省略）');
+                if (authorityRead) throw new Error(`${authorityLabel}传输异常（详细响应已省略）`);
+                throw error;
+            }
         }
         const { data: result, status, headers } = response;
         const httpLabel = Number.isInteger(status) && status >= 100 && status <= 599 ? `HTTP ${status}` : 'HTTP 状态未知';

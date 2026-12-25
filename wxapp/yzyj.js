@@ -199,7 +199,15 @@ class Task {
         }
         const days = Array.isArray(d.dayList) ? d.dayList.flat().filter(x =>
             x && x.currentMonth === true && x.date === d.date) : [];
-        if (days.length !== 1 || typeof days[0].isSigned !== "boolean" || days[0].isSigned !== d.hasSign) {
+        if (days.length !== 1) throw new Error("签到日历状态不唯一或与今日状态冲突");
+        const day = days[0];
+        // Before the first sign of a day, this API returns hasSign=false and
+        // an explicit null calendar entry (currentActivity=null), not false.
+        // Do not coerce missing fields, strings or a contradictory signed day.
+        const emptyUnsignedDay = d.hasSign === false &&
+            Object.prototype.hasOwnProperty.call(day, "isSigned") && day.isSigned === null &&
+            Object.prototype.hasOwnProperty.call(day, "currentActivity") && day.currentActivity === null;
+        if (!emptyUnsignedDay && (typeof day.isSigned !== "boolean" || day.isSigned !== d.hasSign)) {
             throw new Error("签到日历状态不唯一或与今日状态冲突");
         }
         this.authoritySigned = d.hasSign;

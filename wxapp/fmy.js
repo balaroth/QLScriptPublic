@@ -130,6 +130,18 @@ async function confirmedSign(task) {
     } finally { await release(); }
 }
 
+// JWT expiry is only a local cache invalidation hint, never proof of authentication.
+// Expired tokens can still receive a public-looking HTTP 200 sign-info response.
+function cachedTokenExpired(value, now = Date.now()) {
+    if (typeof value !== 'string') return false;
+    const parts = value.split('.');
+    if (parts.length !== 3 || !/^[A-Za-z0-9_-]+$/.test(parts[1])) return false;
+    try {
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+        return typeof payload.exp === 'number' && Number.isFinite(payload.exp) && payload.exp * 1000 <= now;
+    } catch (_) { return false; }
+}
+
 function readCache() {
     try {
         if (!fs.existsSync(TOKEN_CACHE_FILE)) return {};
@@ -245,9 +257,13 @@ class Task {
     async ensureLogin() {
         const cached = readCache()[this.account.openid] || {};
         if (!this.token && cached.token) {
-            this.token = cached.token;
-            this.log("使用缓存token");
-            return;
+            if (!cachedTokenExpired(cached.token)) {
+                this.token = cached.token;
+                this.log("使用缓存token");
+                return;
+            }
+            this.log("缓存token已到期，需重新通过官方登录获取会话");
+            if (READ_ONLY) throw Error("readonly_cached_login_expired");
         }
         if (!this.token) { if(READ_ONLY)throw Error("readonly_requires_valid_cached_login"); await this.login(); }
     }

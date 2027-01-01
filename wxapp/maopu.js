@@ -41,7 +41,7 @@ const WeChatServer = require("./wcs.js");
 
 const ckName = "maopu";
 const MINI_APP_ID = "wxefd0fe341e06b815";
-const BASE = "https://mpb.jingjiu.com/proxy-he";
+const BASE = "https://mpb.jingjiu.com/maopu-caobenhui-service/v1";
 const X_VERSION = "0.0.1";
 const SALT_SIGN = "DYSHJS^M&.YXZRGS";
 const SALT_LOGIN = "DI9ynKTdfWqF";

@@ -38,7 +38,14 @@ const USER_AGENT =
 
 const EP_LOGIN = "/YUN/api/onLogin.aspx";
 const EP_SIGN = "/YUN/Game/2021/QianDao/QianDaoAjax_By28.aspx";
-const EP_USER = null;
+const EP_USER = "/YUN/api/shops/index.aspx";
+const SIGN_PAGE = "/YUN/Game/2021/QianDao/Default.aspx";
+const READ_ONLY = process.env.HOUGONGFANG_READ_ONLY === "1" || process.env.QL_READ_ONLY === "1";
+const crypto = require("crypto");
+const { spawn } = require("child_process");
+const contract = require("../tools/ql-result.js");
+const LOCK_FILE = path.join(__dirname, ".hougongfang_run.lock");
+const LOCK_HELPER = "import fcntl,os,sys;f=open(sys.argv[1],'a');\ntry: fcntl.flock(f.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: sys.exit(75)\np=os.fork()\nif p==0: os.execv(sys.argv[2],sys.argv[2:])\n_,s=os.waitpid(p,0);sys.exit(os.waitstatus_to_exitcode(s))";
 
 const wechat = new WeChatServer({
     url: process.env.wx_server_url || "http://192.168.31.196:8787",
@@ -56,6 +63,7 @@ function readCache() {
 }
 
 function writeCache(cache) {
+    if (READ_ONLY) throw new Error("readonly_auth_cache_write");
     try {
         fs.writeFileSync(TOKEN_CACHE_FILE, JSON.stringify(cache, null, 2), "utf8");
     } catch (e) {
@@ -80,7 +88,7 @@ function form(obj) {
 }
 
 /** 该后端的成功判定 */
-const isOk = (res) => Number(res?.status) === 1;
+const isOk = (res) => res?.status === 1;
 const msgOf = (res) => res?.msg || res?.message || res?.msg || short(res);
 /** 每天跑一次，「已签到」必须当成成功而不是失败 */
 const isAlreadyDone = (t) => /已签|已经签|签到过|重复|已完成|already/i.test(String(t || ""));
@@ -94,6 +102,7 @@ class Task {
         this.account = parseAccount(raw);
         this.token = "";
         this.signedToday = false;
+        this.ctx = contract.createContext();
         // 设备号按 openid 稳定派生：同一账号每次跑都一样，避免被当成新设备
         this.deviceId = "d_" + require("crypto").createHash("md5")
             .update(String(this.account.openid || raw)).digest("hex").slice(0, 16);
@@ -104,7 +113,7 @@ class Task {
     }
 
     async request(apiPath, body = null, withAuth = true, method = "POST", query = null, epHeaders = null) {
-        const isForm = false;
+        const isForm = epHeaders?.["Content-Type"] === "application/x-www-form-urlencoded";
         const headers = {
             "Content-Type": isForm ? "application/x-www-form-urlencoded" : "application/json",
             "User-Agent": USER_AGENT,
@@ -126,6 +135,7 @@ class Task {
             data: isGet ? undefined : (isForm ? form(payload) : payload),
             headers,
             timeout: 20000,
+            maxRedirects: 0,
             validateStatus: () => true,
         });
         if (res.status < 200 || res.status >= 300) {
@@ -175,70 +185,150 @@ class Task {
             this.log("缓存token失效，重新登录");
             this.token = "";
         }
-        if (!this.token) await this.login();
+        if (!this.token) {
+            if (READ_ONLY) throw new Error("readonly_session_invalid");
+            await this.login();
+            if (!await this.queryUser(false)) throw new Error("fresh_session_rejected");
+        }
     }
 
     async queryUser(needLog = true) {
-        if (!EP_USER) return true;
-        const res = await this.request(EP_USER, {}, true, "POST", null, null);
-        if (!isOk(res)) {
-            if (needLog) this.log(`读取资料失败: ${msgOf(res)}`);
-            return false;
-        }
-        // 有的家没有 data/body 包装，响应体本身就是数据（zippo 的 profile 就是）
-        const d = res.data || res.datas || res.body || res || {};
-        if (needLog) {
-            const bits = [];
-            for (const k of ["nickname", "nickName", "name", "memberId", "integral", "points",
-                             "point", "score", "credits", "balance", "coin", "amount"]) {
-                if (d && d[k] !== undefined && d[k] !== null && d[k] !== "") bits.push(`${k}=${d[k]}`);
-            }
-            this.log(`会员: ${bits.join(" ") || short(d, 120)}`);
-        }
+        contract.beginRequest(this.ctx, "member_query");
+        const res = await this.request(EP_USER, { SessionID: this.token, isFirstLoad: 0, JXSPages: false }, true, "POST", { opt: "getData", vers: "20230330001" }, { "Content-Type": "application/x-www-form-urlencoded", "Wx-Min-Version": "1.0.302" });
+        if (res?.status === -10000) return false;
+        if (!isOk(res) || !res.user || typeof res.user.user_guid !== "string" || !res.user.user_guid) throw new Error("member_response_invalid");
+        if (needLog) this.log("官方会话验证通过");
         return true;
     }
 
-    async sign(retry = true) {
-        const res = await this.request(EP_SIGN, {}, true, "POST", { op: "now", vers: new Date().toISOString().slice(0,10).replace(/-/g, "") }, null);
-        if (isOk(res)) return this.log("✅ 签到成功");
-        if (isAlreadyDone(msgOf(res))) return this.log(`✅ 今日已签到（${msgOf(res)}）`);
-        if (isNotRegistered(msgOf(res))) {
-            return this.log(`⚠️ ${msgOf(res)} —— 该微信号还没在该平台注册会员，先在小程序里注册一次再跑`);
-        }
-        if (retry && isAuthError(msgOf(res))) {
-            this.log("会话失效，重新登录后重试");
-            this.token = "";
+    async authority() {
+        contract.beginRequest(this.ctx, "sign_status");
+        const html = await this.request(SIGN_PAGE, null, true, "GET", { SessionID: this.token, WxMinVersion: "1.0.302" });
+        return parseSignPage(html, this.token);
+    }
+
+    statePath() {
+        const id = crypto.createHash("sha256").update(this.account.openid).digest("hex");
+        return path.join(__dirname, ".hougongfang_sign_" + id + ".json");
+    }
+
+    async sign() {
+        const before = await this.authority();
+        if (before.signed) { this.log("今日已签到（官方当天日历确认）"); return true; }
+        if (READ_ONLY) { this.log("只读：今日未签，零业务写"); return true; }
+        const file = this.statePath();
+        const history = readState(file);
+        const previous = history[before.date];
+        let attempts = 0;
+        if (previous) {
+            if (!Number.isSafeInteger(previous.attempts) || previous.attempts < 1 || !Number.isFinite(previous.at) || !["unknown","attempting"].includes(previous.status)) throw new Error("previous_state_invalid");
+            if (Date.now() - previous.at < 1800000) throw new Error("previous_write_cooling");
             await this.login();
-            return this.sign(false);
+            if (!await this.queryUser(false)) throw new Error("recovery_session_invalid");
+            const first = await this.authority();
+            if (first.signed) { this.log("今日已签（恢复前权威确认）"); return true; }
+            await new Promise(resolve => setTimeout(resolve,1000));
+            const second = await this.authority();
+            if (second.signed) { this.log("今日已签（恢复前双读确认）"); return true; }
+            if (first.date !== before.date || second.date !== before.date) throw new Error("recovery_period_changed");
+            attempts = previous.attempts;
         }
-        this.log(`❌ 签到失败: ${msgOf(res)}`);
+        history[before.date] = { status: "attempting", attempts: attempts+1, date: before.date, at: Date.now() };
+        persistState(file, history);
+        contract.beginRequest(this.ctx, "sign", true);
+        let response;
+        try {
+            response = await this.request(EP_SIGN, {}, true, "POST", { op: "now", vers: before.date.replace(/-/g, "") }, { "Content-Type": "application/x-www-form-urlencoded" });
+        } catch (error) { response = { error: error.code || "transport_error" }; }
+        let after;
+        try { after = await this.authority(); } catch (error) { after = null; }
+        const signed = !!after && after.date === before.date && after.signed;
+        history[before.date] = { status: signed ? "success" : "unknown", attempts: attempts+1, date: before.date, at: Date.now(), authorityConfirmed: signed };
+        persistState(file, history);
+        if (!signed) throw new Error("sign_not_authority_confirmed");
+        this.ctx.write_status = "confirmed";
+        this.log("签到成功（官方当天日历确认）");
+        return true;
     }
 
     async run() {
-        if (!this.account.openid) {
-            this.log("跳过：变量值里没有 openid");
-            return;
+        if (!this.account.openid) throw new Error("account_missing");
+        await this.ensureLogin();
+        if (!await this.queryUser()) throw new Error("member_session_invalid");
+        return await this.sign();
+    }
+
+}
+
+function parseSignPage(html, token) {
+    if (typeof html !== "string" || !html.includes('<title>厚工坊微商城</title>')) throw new Error("sign_page_invalid");
+    const fields = decodeURIComponent(String(token)).split(".");
+    if (fields.length !== 3) throw new Error("session_identity_missing");
+    const member = JSON.parse(Buffer.from(fields[2], "base64").toString("utf8"));
+    if (!Number.isSafeInteger(member.UserID) || member.UserID <= 0 || !html.includes("No:" + member.UserID + "</div>")) throw new Error("sign_page_account_conflict");
+    const date = (() => { const p = new Intl.DateTimeFormat("en", { timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit" }).formatToParts(new Date()); const v = Object.fromEntries(p.map(x=>[x.type,x.value])); return `${v.year}-${v.month}-${v.day}`; })();
+    const rows = [...html.matchAll(/<div class='([^']*)' date='(\d{4}-\d{2}-\d{2})'>/g)];
+    if (!rows.length || new Set(rows.map(x => x[2])).size !== rows.length || rows.some(x => !x[1].split(/\s+/).includes("rq-day") || !x[2].startsWith(date.slice(0,7)))) throw new Error("sign_calendar_invalid");
+    const today = rows.filter(x => x[2] === date);
+    if (today.length !== 1) throw new Error("sign_calendar_today_missing");
+    const signed = today[0][1].split(/\s+/).includes("rq-gou");
+    if (!signed && !html.includes("onclick='fn_qiandao();'>今日签到")) throw new Error("sign_calendar_unsigned_incomplete");
+    return { date, signed };
+}
+
+function readState(file) {
+    let data;
+    try { data = JSON.parse(fs.readFileSync(file, "utf8")); } catch (error) { if (error.code === "ENOENT") return {}; throw error; }
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("state_invalid");
+    return data;
+}
+
+function persistState(file, data) {
+    const payload = Buffer.from(JSON.stringify(data));
+    const tmp = file + ".tmp-" + process.pid + "-" + crypto.randomBytes(8).toString("hex");
+    let fd;
+    try {
+        fd = fs.openSync(tmp, "wx", 0o600);
+        for (let offset = 0; offset < payload.length;) {
+            const n = fs.writeSync(fd, payload, offset, payload.length-offset);
+            if (n <= 0) throw new Error("state_zero_write");
+            offset += n;
         }
-        try {
-            await this.ensureLogin();
-            await this.queryUser();
-            await this.sign();
-        } catch (e) {
-            this.log(`执行失败: ${e.message || e}`);
-        }
+        fs.fsyncSync(fd); fs.closeSync(fd); fd = undefined;
+        fs.renameSync(tmp, file);
+        const dir = fs.openSync(path.dirname(file), "r");
+        try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+        if (!fs.readFileSync(file).equals(payload)) throw new Error("state_readback_mismatch");
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
     }
 }
 
-!(async () => {
+async function main() {
     $.checkEnv(ckName);
-    if (!$.userCount) {
-        $.log(`未找到变量 ${ckName}`);
-        return;
+    const contexts = [];
+    let failed = 0;
+    if (!$.userCount) { console.log(contract.format("FAILURE", [{...contract.createContext(), error_kind:"configuration"}], {accounts:0,failed:1})); return 1; }
+    for (const raw of $.userList) {
+        const task = new Task(raw);
+        try { await task.run(); } catch (error) { failed++; contract.fail(task.ctx,error); task.log("执行失败: " + (error.code || error.message)); }
+        contexts.push(task.ctx);
     }
-    for (let i = 0; i < $.userList.length; i++) {
-        await new Task($.userList[i]).run();
-        if (i < $.userList.length - 1) await $.wait(1500, 3000);
+    console.log(contract.format(failed ? "FAILURE" : "SUCCESS", contexts, { accounts: $.userCount, failed, mode: READ_ONLY ? "read_only" : "normal" }));
+    return failed ? 1 : 0;
+}
+
+(async () => {
+    if (!READ_ONLY && process.env.HGF_LOCK_OWNER !== "1") {
+        return await new Promise((resolve, reject) => {
+            const child = spawn("python3", ["-c", LOCK_HELPER, LOCK_FILE, process.execPath, __filename], { stdio: "inherit", env: {...process.env,HGF_LOCK_OWNER:"1"} });
+            child.on("error",reject);
+            child.on("exit",code => { if (code === 75) { console.log(contract.format("FAILURE",[{...contract.createContext(),error_kind:"storage"}],{reason:"lock_busy"})); resolve(1); } else resolve(code === 0 ? 0 : 1); });
+        });
     }
-})()
-    .catch((e) => $.log(e.message || e))
-    .finally(() => $.done());
+    return await main();
+})().then(code => {process.exitCode=code;}).catch(error => {
+    console.log(contract.format("FAILURE",[{...contract.createContext(),error_kind:"storage"}],{reason:"execution_error"}));
+    process.exitCode=1;
+});
